@@ -158,8 +158,14 @@ def test_default_settings_reproduce_the_stored_front():
         import make_default_front
     finally:
         sys.path.remove(str(DATA))
-    expected = json.loads((DATA / "default_front.json").read_text(encoding="utf-8"))
-    assert make_default_front.fit_front() == expected
+    stored = json.loads((DATA / "default_front.json").read_text(encoding="utf-8"))
+    here = make_default_front.environment()
+    if here != stored["environment"]:
+        pytest.skip(
+            "the reference front is bit-exact only where it was generated "
+            f"({stored['environment']}); this is {here}"
+        )
+    assert make_default_front.fit_front() == stored["front"]
 
 
 def test_cache_round_trip_keeps_theta(tmp_path):

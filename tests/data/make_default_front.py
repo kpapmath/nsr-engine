@@ -3,10 +3,16 @@
 Run once against a known-good engine.  ``test_free_constants.py`` refits with
 the same settings and asserts the front is identical, which is how "every new
 option defaults to off and changes nothing" is checked.
+
+Torch's sampling and float reductions differ across platforms and versions,
+so the same seed gives a different front on, say, Linux CI.  The file
+therefore records the environment it was made in, and the exact comparison
+only runs in a matching one; elsewhere the test is skipped rather than failed.
 """
 from __future__ import annotations
 
 import json
+import platform
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +37,19 @@ ENGINE_KWARGS = dict(
 )
 
 
+def environment() -> dict[str, str]:
+    import sympy
+    import torch
+
+    return {
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "torch": torch.__version__,
+        "numpy": np.__version__,
+        "sympy": sympy.__version__,
+    }
+
+
 def fit_front() -> list[dict]:
     X, y = make_data()
     front = NSREngine(**ENGINE_KWARGS).fit(X, y)
@@ -42,5 +61,6 @@ def fit_front() -> list[dict]:
 
 if __name__ == "__main__":
     out = HERE / "default_front.json"
-    out.write_text(json.dumps(fit_front(), indent=2) + "\n", encoding="utf-8")
+    payload = {"environment": environment(), "front": fit_front()}
+    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(out.read_text())
