@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.1
+
+### Fixed
+
+- Fresh installs on Intel macOS could not fit. pip paired torch 2.2.2, the last
+  Intel-macOS torch build, which was compiled against NumPy 1.x, with NumPy 2,
+  and every fit failed with `RuntimeError: Numpy is not available`. On that
+  platform the package now requires `numpy<2`. Other platforms are unchanged.
+
 ## 0.10.0
 
 Every new option is off by default, and the defaults reproduce the 0.9 front
