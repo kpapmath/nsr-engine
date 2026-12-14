@@ -209,6 +209,18 @@ the same output.
 `optimize_front` keeps each point's `score_metric` and accepts a refit only when
 it improves that point's score in its own metric.
 
+### Layer 2 and in-search free constants (0.10.0)
+
+Layer 2 tunes constants *after* the search, so it can only polish structures
+the search already ranked highly with menu constants. `const_mode="free"`
+moves the fit *into* the search: each candidate is rewarded at its best
+constants, so the policy learns structures that only work at an arbitrary
+constant, such as `exp(-0.39 x)` or `log(x + 0.4)`. The two compose. On a
+free-mode front, layer 2 warm-starts from the fitted values and keeps its
+accept-if-better rule, so it cannot undo them. Its limit is
+`refine_max_free_consts` (CLI `--refine-max-free-consts`), separate from the
+search's `search_max_free_consts`.
+
 ## Layer 3 — Joint refit + LASSO prune
 
 Boosting scales each term once, against the residual of its own round only, and

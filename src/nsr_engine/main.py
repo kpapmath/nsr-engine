@@ -291,6 +291,66 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    fc = parser.add_argument_group(
+        "free constants, powers and templates (new in 0.10.0)"
+    )
+    fc.add_argument(
+        "--const-mode",
+        choices=("fixed", "free", "both"),
+        default="fixed",
+        help=(
+            "'fixed' draws constants from --const-tokens (default). 'free' "
+            "replaces them with a placeholder C whose value is fitted per "
+            "candidate before it is scored; 'both' keeps the fixed tokens and "
+            "adds C."
+        ),
+    )
+    _add_bool_arg(
+        fc,
+        "prune_constant_subtrees",
+        default=True,
+        help_text="With free constants, forbid constant-only subtrees "
+        "(unary(C), binary(C, C)) that only waste fits (default).",
+        disable_help_text="Allow constant-only subtrees.",
+    )
+    fc.add_argument("--const-fit-rows", type=int, default=600,
+                    help="Evenly spaced step rows the in-search constant fit uses.")
+    fc.add_argument("--const-fit-max-nfev", type=int, default=None,
+                    help="Evaluations per in-search fit (default 60*(m+1)).")
+    fc.add_argument("--search-max-free-consts", type=int, default=6,
+                    help="Candidates with more free constants are scored at C=1.")
+    fc.add_argument("--n-random-starts", type=int, default=0,
+                    help="Extra N(0,1) starts per fit, beyond C=1 and C=-1.")
+    _add_bool_arg(
+        fc,
+        "const_early_exit",
+        default=True,
+        help_text="Abandon a fit whose first 6 evaluations already score below "
+        "last iteration's elite (mse only; default).",
+        disable_help_text="Always run every fit to completion.",
+    )
+    fc.add_argument("--n-jobs", type=int, default=1,
+                    help="Threads that fit a batch's new candidates in parallel.")
+    fc.add_argument("--pow-domain", choices=("abs", "positive"), default="abs",
+                    help="pow/powC base: |a| ('abs') or NaN for a <= 0 ('positive').")
+    fc.add_argument("--template", default=None,
+                    help="Sympy skeleton with holes G1(x1, x2), ... and free "
+                    "constants C to search inside (single fit, no boosting).")
+    fc.add_argument("--metric-q", type=float, default=8.0,
+                    help="Exponent q of --score-metric lp (default 8).")
+    fc.add_argument("--boost-mode",
+                    choices=("additive", "multiplicative", "log_multiplicative"),
+                    default="additive",
+                    help="Boost a sum of terms (default), a product of affine "
+                    "factors fitted on the ratio y/y_hat ('multiplicative'), or a "
+                    "product of exp factors fitted on log|y| ('log_multiplicative', "
+                    "one-signed non-zero target).")
+    fc.add_argument("--diversity-bonus", type=float, default=0.0,
+                    help="Reward bonus for a token structure not yet seen in a "
+                    "lambda run (0 = off).")
+    fc.add_argument("--min-len", type=int, default=None,
+                    help="Minimum sequence length in boosting rounds after the first.")
+
     layers = parser.add_argument_group("accuracy layers")
     _add_bool_arg(
         layers,
@@ -311,7 +371,7 @@ def parse_args() -> argparse.Namespace:
     layers.add_argument("--boosting-min-gain", type=float, default=0.02)
     layers.add_argument(
         "--term-selection",
-        choices=("elbow", "min_mse"),
+        choices=("elbow", "min_mse", "univariate"),
         default="elbow",
         help="Which point of each boosting round's front becomes the term.",
     )
@@ -323,10 +383,16 @@ def parse_args() -> argparse.Namespace:
         disable_help_text="Leave discovered constants as the search found them.",
     )
     layers.add_argument(
+        "--refine-max-free-consts",
         "--max-free-consts",
+        dest="refine_max_free_consts",
         type=int,
         default=12,
-        help="Skip constant optimization for expressions with more free constants.",
+        help=(
+            "Skip constant optimization (layer 2) for expressions with more "
+            "free constants. --max-free-consts is a deprecated alias; the "
+            "in-search cap is --search-max-free-consts."
+        ),
     )
     layers.add_argument(
         "--max-nfev",
@@ -362,6 +428,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    import sys
+
+    if "--max-free-consts" in sys.argv[1:] or any(
+        a.startswith("--max-free-consts=") for a in sys.argv[1:]
+    ):
+        print(
+            "[nsr] warning: --max-free-consts is deprecated; use "
+            "--refine-max-free-consts (layer 2) or --search-max-free-consts "
+            "(in-search fitting)"
+        )
     args = parser.parse_args()
 
     if args.input_csv is not None and args.target_col is None:
@@ -447,6 +523,20 @@ def _build_engine(args: argparse.Namespace, *, cache_prefix: str | None = None) 
         prefilter_per_complexity=args.prefilter_per_complexity,
         prefilter_metric=args.prefilter_metric,
         exact_prefilter_multiple=args.exact_prefilter_multiple,
+        const_mode=args.const_mode,
+        prune_constant_subtrees=args.prune_constant_subtrees,
+        const_fit_rows=args.const_fit_rows,
+        const_fit_max_nfev=args.const_fit_max_nfev,
+        search_max_free_consts=args.search_max_free_consts,
+        n_random_starts=args.n_random_starts,
+        const_early_exit=args.const_early_exit,
+        n_jobs=args.n_jobs,
+        pow_domain=args.pow_domain,
+        refine_max_free_consts=args.refine_max_free_consts,
+        metric_q=args.metric_q,
+        template=args.template,
+        diversity_bonus=args.diversity_bonus,
+        min_len=args.min_len,
     )
 
 
@@ -455,7 +545,7 @@ def _fit_front(args: argparse.Namespace, X, y, *, cache_prefix: str | None = Non
     const_opt_kwargs = {
         "max_nfev": args.max_nfev,
         "seed": args.seed,
-        "max_free_consts": args.max_free_consts,
+        "max_free_consts": args.refine_max_free_consts,
         "fit_subsample": args.fit_subsample,
     }
     refiner = (
@@ -464,7 +554,7 @@ def _fit_front(args: argparse.Namespace, X, y, *, cache_prefix: str | None = Non
         else None
     )
 
-    if not args.boosting:
+    if not args.boosting or args.template is not None:
         front = _build_engine(args, cache_prefix=cache_prefix).fit(X, y)
         if not args.constant_opt:
             return front
@@ -483,6 +573,8 @@ def _fit_front(args: argparse.Namespace, X, y, *, cache_prefix: str | None = Non
         # A fresh engine per round, with a seed that moves, so rounds do not
         # repeat the same search on the residual.
         engine.random_state += round_idx
+        if round_idx >= 2:
+            engine._min_len_active = args.min_len
         return engine
 
     booster = ResidualBoostedNSR(
@@ -491,6 +583,8 @@ def _fit_front(args: argparse.Namespace, X, y, *, cache_prefix: str | None = Non
         min_gain=args.boosting_min_gain,
         term_refiner=refiner,
         term_selection=args.term_selection,
+        mode=args.boost_mode,
+        metric_q=args.metric_q,
     )
     front = booster.fit(X, y)
     for record in booster.rounds_:

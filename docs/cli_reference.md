@@ -131,9 +131,9 @@ helps.
 | `--boosting` / `--no-boosting` | `True` | Flag | Layer 1. Fit additive terms by re-running the engine on each round's residual, instead of a single fit. On by default: round 1 is plain NSR, so the boosted front is never worse than the unboosted one. Pass `--no-boosting` for a single fit at roughly `1/--boosting-max-rounds` of the cost. |
 | `--boosting-max-rounds` | `3` | Any integer `>= 1` | Hard cap on the number of additive terms. |
 | `--boosting-min-gain` | `0.02` | Any float | After round 1, keep a round only if it cuts training MSE by at least this relative amount. |
-| `--term-selection` | `"elbow"` | `"elbow"`, `"min_mse"` | Which point of each round's front becomes that round's term. `"elbow"` keeps terms compact; `"min_mse"` recovers more per round. |
+| `--term-selection` | `"elbow"` | `"elbow"`, `"min_mse"`, `"univariate"` | Which point of each round's front becomes that round's term. `"elbow"` keeps terms compact; `"min_mse"` recovers more per round; `"univariate"` (0.10.0) takes the simplest one-variable term within 1% of the best one-variable term, which suits separable products. |
 | `--constant-opt` / `--no-constant-opt` | `False` | Flag | Layer 2. Refit float constants by least squares. With boosting it refines each term before subtraction; under `--no-boosting`, every point of the front. |
-| `--max-free-consts` | `12` | Any positive integer | Skip constant optimization for expressions with more free constants than this. More free parameters is slow and overfits. |
+| `--refine-max-free-consts` | `12` | Any positive integer | Skip layer-2 constant optimization for expressions with more constants than this. More free parameters is slow and overfits. Called `--max-free-consts` before 0.10.0; that name still works, with a deprecation warning. Not to be confused with `--search-max-free-consts`, the in-search limit. |
 | `--max-nfev` | `200` | Any positive integer | Maximum residual evaluations per least-squares solve. |
 | `--joint-refit` / `--no-joint-refit` | `False` | Flag | Layer 3. Re-weight the boosted terms jointly and prune redundant ones. Needs boosting, so it is incompatible with `--no-boosting`. |
 | `--joint-refit-estimator` | `"lasso_cv"` | `"lasso_cv"`, `"ols"` | Estimator for the joint refit. `"lasso_cv"` gives sparse weights so redundant terms can be pruned; `"ols"` skips the sparsity penalty. |
@@ -163,6 +163,43 @@ python main.py --no-boosting --constant-opt
 When boosting is combined with a `--metric` other than `mse`, terms are still
 selected using that metric, but the boosted front's points are reported in
 MSE.
+
+## Free constants, powers and templates
+
+New in 0.10.0. All off by default: without these flags a run is identical to
+0.9. See the README section of the same name for the ideas behind them.
+
+| Argument | Default | Available options | Explanation |
+| --- | --- | --- | --- |
+| `--const-mode` | `"fixed"` | `"fixed"`, `"free"`, `"both"` | `"fixed"` draws constants from `--const-tokens`. `"free"` replaces them with a placeholder `C` that is fitted, per candidate, before the candidate is scored. `"both"` keeps the fixed tokens and adds `C`. |
+| `--prune-constant-subtrees` / `--no-prune-constant-subtrees` | `True` | Flag | With `C` available, forbid constant-only subtrees (`unary(C)`, `binary(C, C)`): they add no expressiveness and cost a fit each. |
+| `--const-fit-rows` | `600` | Positive integer | Evenly spaced rows of each training step the in-search fit uses. Exact scoring always refits on every training row. |
+| `--const-fit-max-nfev` | `60*(m+1)` | Positive integer | Optimiser evaluations per in-search fit of `m` constants. |
+| `--search-max-free-consts` | `6` | Positive integer | Candidates with more `C`s are scored at `C = 1`, unfitted, and counted as flagged. |
+| `--n-random-starts` | `0` | Non-negative integer | Extra `N(0, 1)` starting points per fit, in addition to `C = 1`, `C = -1` and `C = ±3`. |
+| `--const-early-exit` / `--no-const-early-exit` | `True` | Flag | Abandon a fit whose first 6 evaluations score below the previous iteration's elite (MSE metric only). |
+| `--n-jobs` | `1` | Positive integer | Threads that fit a batch's new candidates in parallel. Results are identical to `1`. |
+| `--pow-domain` | `"abs"` | `"abs"`, `"positive"` | Base of `pow`/`powC`: `|a|`, or `a` with NaN for `a <= 0`. |
+| `--template` | `None` | Sympy expression | A fixed skeleton with free constants `C` and holes `G1(x1, x2)`, `G2`, ... the policy fills (a bare `Gk` may use every feature). Runs a single fit, no boosting. |
+| `--score-metric` | `"mse"` | also `"minimax"`, `"lp"`, `"max_rel"` | Worst-case metrics: max \|residual\|, the `--metric-q` norm, max relative error. |
+| `--metric-q` | `8` | Float `>= 1` | Exponent `q` of `lp`. |
+| `--boost-mode` | `"additive"` | `"additive"`, `"multiplicative"`, `"log_multiplicative"` | Boost a sum of terms, a product of factors fitted on the ratio `y / ŷ` (weighted by `ŷ²`), or a sum on `log\|y\|` (one-signed, non-zero target). |
+| `--diversity-bonus` | `0.0` | Non-negative float | Reward bonus for a token structure not yet seen in the lambda run. |
+| `--min-len` | `None` | Positive integer | Minimum sequence length in boosting rounds 2 and later, so a late round cannot return a bare constant. |
+
+Operators: `pow` is a binary token (`--binary-ops '+,-,*,/,pow'`); `powC`
+(`|a|^C`) and `expC` (`exp(C*a)`) are unary tokens with a free constant
+and need `--const-mode free` or `both`.
+
+```bash
+# Free constants with power shortcuts
+python -m nsr_engine.main --const-mode free --binary-ops '+,-,*,/,pow' \
+    --unary-ops square,log,exp,powC,expC
+# Search inside a known skeleton
+python -m nsr_engine.main --const-mode free --template "C*log(x2 + C) + G1(x1, x3)"
+# A product of one-variable factors
+python -m nsr_engine.main --boost-mode multiplicative --term-selection univariate
+```
 
 ## Operator tokens
 

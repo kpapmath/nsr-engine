@@ -88,10 +88,30 @@ _BINARY_OPS: tuple[str, ...] = ("+", "-", "*", "/")
 _UNARY_OPS: tuple[str, ...] = ("square", "abs", "log")
 _CONST_TOKENS: tuple[str, ...] = ("-1.0", "-0.5", "0.5", "1.0", "2.0")
 
+# New in 0.10.0: free constants and a power operator, all opt-in.
+#
+# * ``_FREE_CONST_TOKEN`` (``"C"``) is a placeholder terminal whose value is
+#   fitted per candidate before it is scored (``const_mode="free"``/``"both"``).
+# * ``"pow"`` is a binary op, opt-in through ``binary_ops=(..., "pow")``.
+# * ``"powC"`` (``|a|**C``) and ``"expC"`` (``exp(C*a)``) are unary shortcuts
+#   carrying their own free constant, opt-in through ``unary_ops`` and only
+#   available when constants are free.
+_FREE_CONST_TOKEN = "C"
+_POW_TOKEN = "pow"
+_SUPPORTED_BINARY_OPS: tuple[str, ...] = ("+", "-", "*", "/", _POW_TOKEN)
+_PARAM_UNARY_OPS: tuple[str, ...] = ("powC", "expC")
+_CONST_MODES: tuple[str, ...] = ("fixed", "free", "both")
+_BOOST_MODES: tuple[str, ...] = ("additive", "multiplicative", "log_multiplicative")
+
 # Rows gathered for constant refinement on the out-of-core path. Fitting a few
 # coefficients by least squares does not need millions of rows, and holding the
 # whole train range in memory would defeat `fit_memmap`.
 _REFIT_SUBSAMPLE_ROWS = 200_000
+
+# Row weights (``fit(..., sample_weight=...)``) ride along in the arrays dict
+# under this key, so every row subsample carries its weights with it.  No
+# token can collide with it.
+_WEIGHT_KEY = "__weight__"
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +233,62 @@ _SCORE_METRICS: tuple[str, ...] = (
     "r2",
     "adjusted_r2",
 )
+# New in 0.10.0: worst-case metrics (see ``score_metric`` in NSREngine).  Kept
+# in their own tuple rather than appended to ``_SCORE_METRICS``: code that
+# extends the engine by patching that tuple and ``_metric_from_residuals``
+# (the only way before ``register_metric``) checks it for these names, and
+# must keep working.
+_EXTRA_SCORE_METRICS: tuple[str, ...] = ("minimax", "lp", "max_rel")
+# Metrics a single row can dominate.  On a small random step subsample they
+# change every iteration and are too noisy to drive the policy.
+_WORST_CASE_METRICS: frozenset[str] = frozenset({"minimax", "lp", "max_rel"})
+# Default exponent of the ``"lp"`` metric.
+_DEFAULT_METRIC_Q = 8.0
+
+# User metrics added through ``register_metric``: name -> (fn, scale_fn).
+_CUSTOM_METRICS: dict[str, tuple[Callable[..., float], Callable[..., float]]] = {}
+
+
+def register_metric(
+    name: str,
+    fn: Callable[[np.ndarray, np.ndarray], float],
+    scale_fn: Callable[[np.ndarray], float],
+) -> None:
+    """Register a custom ``score_metric`` (new in 0.10.0).
+
+    ``fn(resid, y) -> float`` is a *loss* -- lower is better -- computed from
+    ``resid = y - prediction`` on the rows where both are finite.
+    ``scale_fn(y) -> float`` is the loss of the best constant model, which
+    normalises the reward exactly as ``_target_metric_scale`` does for the
+    built-in metrics.
+
+    Registered metrics work with :meth:`NSREngine.fit` and the booster; the
+    out-of-core :meth:`NSREngine.fit_memmap` path cannot stream an arbitrary
+    function and rejects them.  Registering a built-in name is an error.
+    """
+    key = name.lower()
+    if key in _SCORE_METRICS or key in _EXTRA_SCORE_METRICS:
+        raise ValueError(f"{name!r} is a built-in metric and cannot be re-registered")
+    _CUSTOM_METRICS[key] = (fn, scale_fn)
+
+
+def _known_metric(metric: str) -> bool:
+    return (
+        metric in _SCORE_METRICS
+        or metric in _EXTRA_SCORE_METRICS
+        or metric in _CUSTOM_METRICS
+    )
+
+
+def _q_kw(metric: str, q: float) -> dict[str, float]:
+    """``{"q": q}`` for the one metric that takes it, else nothing.
+
+    Passing ``q`` only where it means something keeps every other call
+    signature-compatible with a ``_metric_from_residuals`` or
+    ``_target_metric_scale`` replaced by code written before 0.10.0.
+    """
+    return {"q": q} if metric == "lp" else {}
+
 _METRIC_EPS = 1e-10
 _PREFILTER_METRICS: tuple[str, ...] = ("exact", "approx")
 
@@ -266,6 +342,7 @@ def _eval_prefix_numpy(
     tokens: list[str],
     arrays: dict[str, np.ndarray],
     n_rows: int,
+    pow_domain: str = "abs",
 ) -> np.ndarray | None:
     """Evaluate a prefix-notation token list numerically on *arrays*.
 
@@ -302,6 +379,13 @@ def _eval_prefix_numpy(
                 return None
             safe_r = np.where(np.abs(r) < 1e-9, np.nan, r)
             return l / safe_r
+        if tok == _POW_TOKEN:
+            l, r = _rec(), _rec()
+            if l is None or r is None:
+                return None
+            from nsr_engine.freeconst import pow_numpy
+
+            return pow_numpy(l, r, pow_domain).astype(dtype, copy=False)
         if tok in _NUMPY_UNARY:
             a = _rec()
             if a is None:
@@ -381,10 +465,37 @@ def _metric_from_residuals(
     *,
     y: np.ndarray | None = None,
     n_params: int = 1,
+    q: float = _DEFAULT_METRIC_Q,
 ) -> float:
     resid = np.asarray(resid, dtype=np.float64)
     if metric == "mse":
         return float(np.mean(resid * resid))
+    if metric == "minimax":
+        # Worst case of the intercept-optimal model: shifting the intercept to
+        # the residual's mid-range leaves a max error of half its range.
+        if resid.size == 0:
+            return float("nan")
+        return float((np.max(resid) - np.min(resid)) / 2.0)
+    if metric == "lp":
+        if resid.size == 0:
+            return float("nan")
+        q = float(q)
+        a = np.abs(resid)
+        top = float(np.max(a))
+        if top == 0.0:
+            return 0.0
+        # Factor out the max so |r|**q cannot overflow for large q.
+        return float(top * np.mean((a / top) ** q) ** (1.0 / q))
+    if metric == "max_rel":
+        # Max relative error of exp(pred) against exp(y), for a log-target fit.
+        if resid.size == 0:
+            return float("nan")
+        with np.errstate(over="ignore"):
+            return float(np.max(np.abs(np.expm1(resid))))
+    if metric in _CUSTOM_METRICS:
+        if y is None:
+            raise ValueError(f"{metric} requires target values")
+        return float(_CUSTOM_METRICS[metric][0](resid, np.asarray(y, dtype=np.float64)))
     if metric == "rmse":
         return float(math.sqrt(float(np.mean(resid * resid))))
     if metric == "mae":
@@ -435,12 +546,21 @@ def _r2_from_sse(
     return float(1.0 - (1.0 - r2) * (n - 1) / denom)
 
 
-def _target_metric_scale(y: np.ndarray, metric: str) -> float:
+def _target_metric_scale(
+    y: np.ndarray, metric: str, q: float = _DEFAULT_METRIC_Q
+) -> float:
     y = np.asarray(y, dtype=np.float64)
     if y.size == 0:
         return 1.0
     centered = y - float(np.mean(y))
-    if metric == "mse":
+    if metric in {"minimax", "lp", "max_rel"}:
+        # The metric's value for the best constant model, as for the others.
+        scale = _metric_from_residuals(centered, metric, y=y, **_q_kw(metric, q))
+        if not math.isfinite(scale):
+            scale = 1.0
+    elif metric in _CUSTOM_METRICS:
+        scale = float(_CUSTOM_METRICS[metric][1](y))
+    elif metric == "mse":
         scale = float(np.mean(centered * centered))
     elif metric == "rmse":
         scale = float(math.sqrt(float(np.mean(centered * centered))))
@@ -606,8 +726,17 @@ def _to_sympy_affine(
     feat_mean: dict[str, float] | None = None,
     feat_std: dict[str, float] | None = None,
     feat_mode: str | None = None,
+    *,
+    theta: tuple[float, ...] | None = None,
+    program: Any = None,
 ) -> tuple[str, Any] | None:
     """Convert a prefix token list to ``b0 + b1 * expr`` in *raw* feature terms.
+
+    ``program`` (new in 0.10.0) is a compiled program (see
+    :mod:`nsr_engine.freeconst` / :mod:`nsr_engine.templates`) to build the
+    expression from instead of ``tokens``; ``theta`` holds its fitted free
+    constants, written in place of each ``C``.  Without a program, a token
+    sequence that contains free constants or ``pow`` is compiled here.
 
     If ``feat_mean``/``feat_std`` are given (feature scaling), every feature
     symbol ``f`` is substituted with ``(f - mean) / std`` so the returned
@@ -648,6 +777,9 @@ def _to_sympy_affine(
         if tok in _CONST_VALUES:
             return sp.Float(_CONST_VALUES[tok])
 
+        return _leaf(tok)
+
+    def _leaf(tok: str) -> Any:
         sym = sp.Symbol(tok)
         if feat_mean is not None and tok in feat_mean:
             std = feat_std[tok] if feat_std is not None else 1.0
@@ -656,6 +788,13 @@ def _to_sympy_affine(
             scaled = (base - sp.Float(feat_mean[tok])) / sp.Float(std)
             return sp.exp(scaled) if feat_mode == "geometric" else scaled
         return sym
+
+    if program is None and _needs_program(tokens):
+        from nsr_engine.freeconst import compile_prefix
+
+        program = compile_prefix(tokens)
+        if program is None:
+            return None
 
     # Building the expression is where a pathological candidate actually burns
     # its time -- sympy evaluates as it constructs, exponentially in unary
@@ -671,7 +810,7 @@ def _to_sympy_affine(
     limit = _budget_seconds("NSR_CONVERT_TIMEOUT_S", _CONVERT_TIMEOUT_S)
     try:
         with _time_budget(limit):
-            expr = _rec()
+            expr = _rec() if program is None else program.to_sympy(theta, _leaf, sp)
             if expr is None:
                 return None
             final = sp.Float(b0) + sp.Float(b1) * expr
@@ -695,8 +834,21 @@ def _to_sympy_affine(
     return eq_str, simplified
 
 
-def _to_sympy(tokens: list[str]) -> tuple[str, Any] | None:
-    """Convert a prefix token list to a sympy expression."""
+def _needs_program(tokens: Any) -> bool:
+    """Whether a token sequence uses anything only the compiled evaluator knows."""
+    return any(
+        t == _FREE_CONST_TOKEN or t == _POW_TOKEN or t in _PARAM_UNARY_OPS
+        for t in tokens
+    )
+
+
+def _to_sympy(
+    tokens: list[str], theta: tuple[float, ...] | None = None
+) -> tuple[str, Any] | None:
+    """Convert a prefix token list to a sympy expression.
+
+    ``theta`` (new in 0.10.0) supplies the fitted value of each free constant.
+    """
     try:
         import sympy as sp
     except ImportError:
@@ -732,10 +884,21 @@ def _to_sympy(tokens: list[str]) -> tuple[str, Any] | None:
 
         return sp.Symbol(tok)
 
+    program = None
+    if _needs_program(tokens):
+        from nsr_engine.freeconst import compile_prefix
+
+        program = compile_prefix(tokens)
+        if program is None:
+            return None
+
     limit = _budget_seconds("NSR_CONVERT_TIMEOUT_S", _CONVERT_TIMEOUT_S)
     try:
         with _time_budget(limit):
-            expr = _rec()
+            expr = (
+                _rec() if program is None
+                else program.to_sympy(theta, sp.Symbol, sp)
+            )
     except (TimeoutError, RecursionError):
         return None
     if expr is None:
@@ -806,6 +969,18 @@ class _TokenLibrary:
     binary_mask: "torch.Tensor"
     feature_mask: "torch.Tensor"  # (V_out,) True for feature (variable) tokens
     child_forbidden: "torch.Tensor"  # (V, V_out) True => token forbidden as child
+    # New in 0.10.0, all inert by default (None / 1).
+    # Constant-subtree pruning: forbidden as the child of a unary parent, always
+    # applied (unlike ``child_forbidden``, which follows ``grammar_constraints``).
+    prune_child_forbidden: "torch.Tensor | None" = None
+    # (V_out,) constant terminals, and (V,) binary ops whose two children may
+    # not both be constants: after "<op> <const>", a const is forbidden.
+    const_mask: "torch.Tensor | None" = None
+    pair_ops: "torch.Tensor | None" = None
+    # Templates: number of back-to-back trees per sequence, and per tree the
+    # feature tokens it may not use, (K, V_out).
+    n_trees: int = 1
+    hole_forbidden: "torch.Tensor | None" = None
 
 
 def _make_library(
@@ -814,7 +989,19 @@ def _make_library(
     unary_ops: tuple[str, ...],
     const_tokens: tuple[str, ...],
     device: "torch.device",
+    *,
+    prune_constants: bool = False,
+    pair_rule_ops: tuple[str, ...] = (),
+    hole_vars: "list[tuple[str, ...] | None] | None" = None,
 ) -> _TokenLibrary:
+    """Vocab plus the pre-computed mask tensors sampling needs.
+
+    New in 0.10.0: ``prune_constants`` forbids ``unary(const)`` and
+    ``pair_rule_ops`` lists the binary ops whose two children may not both be
+    constants -- such subtrees only waste fits, since the affine wrapper
+    already supplies a scale and an offset.  ``hole_vars`` (templates) gives,
+    per back-to-back tree, the features it may use (``None``: all of them).
+    """
     vocab, token_to_id = _build_vocab(features, binary_ops, unary_ops, const_tokens)
     v_out = len(vocab) - 1
     arities = [_get_arity(vocab[i], binary_ops, unary_ops) for i in range(v_out)]
@@ -839,6 +1026,37 @@ def _make_library(
             if c is not None and c < v_out:
                 child_forbidden[p, c] = True
 
+    const_set = set(const_tokens)
+    const_mask = torch.tensor(
+        [vocab[i] in const_set for i in range(v_out)], dtype=torch.bool, device=device
+    )
+    prune_child_forbidden = None
+    if prune_constants:
+        prune_child_forbidden = torch.zeros(
+            len(vocab), v_out, dtype=torch.bool, device=device
+        )
+        for op in unary_ops:
+            p = token_to_id[op]
+            prune_child_forbidden[p] = const_mask
+    pair_ops = None
+    pair_set = set(pair_rule_ops) & set(binary_ops)
+    if pair_set:
+        pair_ops = torch.tensor(
+            [t in pair_set for t in vocab], dtype=torch.bool, device=device
+        )
+    n_trees = 1
+    hole_forbidden = None
+    if hole_vars is not None:
+        n_trees = len(hole_vars)
+        hole_forbidden = torch.zeros(n_trees, v_out, dtype=torch.bool, device=device)
+        for k, allowed in enumerate(hole_vars):
+            if allowed is None:
+                continue
+            keep = set(allowed)
+            for i in range(v_out):
+                if vocab[i] in feature_set and vocab[i] not in keep:
+                    hole_forbidden[k, i] = True
+
     return _TokenLibrary(
         vocab=vocab,
         token_to_id=token_to_id,
@@ -849,6 +1067,11 @@ def _make_library(
         binary_mask=(arity == 2),
         feature_mask=feature_mask,
         child_forbidden=child_forbidden,
+        prune_child_forbidden=prune_child_forbidden,
+        const_mask=const_mask if (pair_ops is not None or prune_constants) else None,
+        pair_ops=pair_ops,
+        n_trees=n_trees,
+        hole_forbidden=hole_forbidden,
     )
 
 
@@ -862,6 +1085,11 @@ def _allowed_mask(
     prev_token_ids: torch.Tensor,
     budget: int,
     constrain: bool,
+    *,
+    prev2_token_ids: "torch.Tensor | None" = None,
+    hole_idx: "torch.Tensor | None" = None,
+    step: int = 0,
+    min_len: int | None = None,
 ) -> torch.Tensor:
     """Boolean ``(B, V_out)`` mask of tokens emittable at the current step.
 
@@ -881,7 +1109,85 @@ def _allowed_mask(
         constrained = allow & ~lib.child_forbidden[prev_token_ids]
         dead = ~constrained.any(dim=1, keepdim=True)
         allow = torch.where(dead, allow, constrained)
+    # 0.10.0 rules below; each is skipped for a row it would leave empty, the
+    # same fallback as above, so the arity/length budget always stays feasible.
+    if min_len is not None and step + 1 < min_len:
+        # A terminal that closes the last open slot would end the sequence
+        # before ``min_len`` tokens: forbid it while an operator still fits.
+        closing = (arity_remaining == 1).unsqueeze(1) & lib.terminal_mask.unsqueeze(0)
+        trimmed = allow & ~closing
+        dead = ~trimmed.any(dim=1, keepdim=True)
+        allow = torch.where(dead, allow, trimmed)
+    extra = None
+    if lib.prune_child_forbidden is not None:
+        extra = lib.prune_child_forbidden[prev_token_ids]
+    if lib.pair_ops is not None and prev2_token_ids is not None:
+        # In prefix order, "<binary> <terminal> t" makes t the binary op's
+        # second child; a const there after a const first child is a constant
+        # subtree.
+        prev_is_const = torch.zeros_like(prev_token_ids, dtype=torch.bool)
+        valid_prev = prev_token_ids < lib.const_mask.numel()
+        prev_is_const[valid_prev] = lib.const_mask[prev_token_ids[valid_prev]]
+        both = lib.pair_ops[prev2_token_ids] & prev_is_const
+        pair = both.unsqueeze(1) & lib.const_mask.unsqueeze(0)
+        extra = pair if extra is None else (extra | pair)
+    if lib.hole_forbidden is not None and hole_idx is not None:
+        hole = lib.hole_forbidden[hole_idx.clamp(max=lib.n_trees - 1)]
+        extra = hole if extra is None else (extra | hole)
+    if extra is not None:
+        trimmed = allow & ~extra
+        dead = ~trimmed.any(dim=1, keepdim=True)
+        allow = torch.where(dead, allow, trimmed)
     return allow
+
+
+class _MaskTracker:
+    """Sampling state the 0.10.0 masking rules need beyond the previous token.
+
+    Tracks the token two steps back (constant-pair pruning) and, for
+    templates, which back-to-back tree is being sampled.  With none of those
+    rules active it hands ``_allowed_mask`` nothing, so the default sampler
+    runs exactly the operations it always did.
+    """
+
+    def __init__(self, lib: _TokenLibrary, b: int, device: "torch.device") -> None:
+        self.lib = lib
+        self.pair = lib.pair_ops is not None
+        self.holes = lib.hole_forbidden is not None
+        self.prev2 = (
+            torch.full((b,), lib.start_id, dtype=torch.long, device=device)
+            if self.pair else None
+        )
+        self.hole_idx = (
+            torch.zeros(b, dtype=torch.long, device=device) if self.holes else None
+        )
+
+    def kwargs(self, step: int, min_len: int | None) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.pair:
+            out["prev2_token_ids"] = self.prev2
+        if self.holes:
+            out["hole_idx"] = self.hole_idx
+        if min_len is not None:
+            out["step"] = step
+            out["min_len"] = min_len
+        return out
+
+    def advance(
+        self,
+        prev_ids: torch.Tensor,
+        arity_remaining: torch.Tensor,
+        active: torch.Tensor,
+    ) -> None:
+        """Call after ``arity_remaining`` is updated, before ``token_ids`` is."""
+        if self.pair:
+            self.prev2 = torch.where(active, prev_ids, self.prev2)
+        if self.holes:
+            # Tree k is complete once the open-slot count falls to K - k - 1.
+            done = active & (
+                arity_remaining == (self.lib.n_trees - self.hole_idx - 1)
+            )
+            self.hole_idx = self.hole_idx + done.long()
 
 
 def _sample_batch(
@@ -891,6 +1197,7 @@ def _sample_batch(
     max_len: int,
     device: torch.device,
     constrain: bool = False,
+    min_len: int | None = None,
 ) -> tuple[list[list[str]], torch.Tensor, torch.Tensor]:
     """Sample ``batch_size`` expressions from the policy in parallel.
 
@@ -902,8 +1209,10 @@ def _sample_batch(
     b = batch_size
     hidden = policy.init_hidden(device, b)
     token_ids = torch.full((b,), lib.start_id, dtype=torch.long, device=device)
-    arity_remaining = torch.ones(b, dtype=torch.long, device=device)
+    # A template asks for ``n_trees`` back-to-back trees: K open slots.
+    arity_remaining = torch.full((b,), lib.n_trees, dtype=torch.long, device=device)
     active = torch.ones(b, dtype=torch.bool, device=device)
+    track = _MaskTracker(lib, b, device)
 
     seq_log_prob = torch.zeros(b, device=device)
     entropy_sum = torch.zeros(b, device=device)
@@ -914,7 +1223,10 @@ def _sample_batch(
         logits, hidden_new = policy.step_batch(token_ids, hidden)
         hidden = torch.where(active.unsqueeze(1), hidden_new, hidden)
 
-        allow = _allowed_mask(lib, arity_remaining, token_ids, max_len - step, constrain)
+        allow = _allowed_mask(
+            lib, arity_remaining, token_ids, max_len - step, constrain,
+            **track.kwargs(step, min_len),
+        )
 
         logits = logits.masked_fill(~allow, -1e9)
         log_p = F.log_softmax(logits, dim=-1)
@@ -937,6 +1249,7 @@ def _sample_batch(
         step_active.append(active.clone())
 
         arity_remaining = arity_remaining + (lib.arity[ids] - 1) * active.long()
+        track.advance(token_ids, arity_remaining, active)
         token_ids = torch.where(active, ids, token_ids)
         active = active & (arity_remaining > 0)
         if not bool(active.any()):
@@ -959,6 +1272,7 @@ def _sequence_log_probs(
     max_len: int,
     device: torch.device,
     constrain: bool,
+    min_len: int | None = None,
 ) -> torch.Tensor:
     """Teacher-forced log-prob of each given token sequence under ``policy``.
 
@@ -982,12 +1296,16 @@ def _sequence_log_probs(
 
     hidden = policy.init_hidden(device, b)
     token_ids = torch.full((b,), lib.start_id, dtype=torch.long, device=device)
-    arity_remaining = torch.ones(b, dtype=torch.long, device=device)
+    arity_remaining = torch.full((b,), lib.n_trees, dtype=torch.long, device=device)
     logp = torch.zeros(b, device=device)
+    track = _MaskTracker(lib, b, device)
 
     for step in range(span):
         logits, hidden = policy.step_batch(token_ids, hidden)
-        allow = _allowed_mask(lib, arity_remaining, token_ids, max_len - step, constrain)
+        allow = _allowed_mask(
+            lib, arity_remaining, token_ids, max_len - step, constrain,
+            **track.kwargs(step, min_len),
+        )
         logits = logits.masked_fill(~allow, -1e9)
         log_p = F.log_softmax(logits, dim=-1)
 
@@ -998,6 +1316,7 @@ def _sequence_log_probs(
         logp = logp + step_lp * active.float()
 
         arity_remaining = arity_remaining + (lib.arity[cur] - 1) * active.long()
+        track.advance(token_ids, arity_remaining, active)
         token_ids = torch.where(active, cur, token_ids)
 
     return logp
@@ -1014,6 +1333,8 @@ class _OOCExpr:
     tokens: tuple[str, ...]
     complexity: int
     approx_mse: float
+    # New in 0.10.0: fitted free constants, in slot order (None: none).
+    theta: tuple[float, ...] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1052,8 +1373,10 @@ class _BoostingRound:
         self._engine = engine
         self._sink = sink
 
-    def fit(self, X: pd.DataFrame, y: pd.Series) -> ParetoFront:
-        front = self._engine.fit(X, y)
+    def fit(
+        self, X: pd.DataFrame, y: pd.Series, sample_weight: Any = None
+    ) -> ParetoFront:
+        front = self._engine.fit(X, y, sample_weight=sample_weight)
         self._sink.append(front)
         return front
 
@@ -1261,7 +1584,67 @@ class NSREngine:
     boosting_term_selection:
         ``"elbow"`` takes each round's elbow point, keeping terms compact;
         ``"min_mse"`` takes the round's most accurate point, recovering more per
-        round when parsimony is not the priority.
+        round when parsimony is not the priority.  ``"univariate"`` (0.10.0)
+        takes the simplest one-variable point within 1% of the best
+        one-variable point -- the right choice for a separable product.
+
+    Free constants, powers, templates and hooks (all new in 0.10.0, all off
+    by default, so that the defaults reproduce the 0.9 front exactly):
+
+    const_mode:
+        ``"fixed"`` draws constants from ``const_tokens``.  ``"free"`` replaces
+        them with one placeholder ``"C"`` whose value is fitted per candidate
+        (Levenberg-Marquardt on the inner constants, the outer ``b0 + b1*expr``
+        in closed form) before the candidate is scored.  ``"both"`` offers the
+        menu and ``C``.  Fitted values are cached per token sequence and per
+        boosting round, refitted on every row at exact scoring, and written
+        into the printed equation; see ``ParetoPoint.theta``.
+    prune_constant_subtrees:
+        Forbid constant-only subtrees (``unary(C)``, ``binary(C, C)``) while
+        ``C`` is in the grammar.  They add no expressiveness.
+    const_fit_rows, const_fit_max_nfev, n_random_starts, const_optimizer:
+        The in-search fit: at most ``const_fit_rows`` evenly spaced step rows,
+        ``const_fit_max_nfev`` evaluations (default ``60*(m+1)`` for ``m``
+        constants), extra ``N(0,1)`` starts beyond ``C = +-1`` and
+        ``const_screen_starts``, and an optional replacement optimiser
+        ``fn(residual, jac, x0, max_nfev) -> x``.
+    const_screen_starts:
+        Constant values (all ``C`` equal) screened alongside ``+-1``; the two
+        best starts by loss are then solved.  Default ``(3.0, -3.0)``, which
+        reaches shifts and rates outside the unit range.
+    const_early_exit:
+        Abandon a fit whose first evaluations already score below the previous
+        iteration's elite quantile (``score_metric="mse"`` only).
+    search_max_free_consts:
+        Candidates with more ``C`` are scored at ``C = 1`` and counted in
+        ``const_fit_stats_.n_flagged``.  Default 6.
+    n_jobs:
+        Threads fitting a batch's new candidates.  Results equal ``n_jobs=1``.
+    pow_domain:
+        Base of ``pow``/``powC``: ``"abs"`` (``|a|^b``) or ``"positive"``
+        (NaN for ``a <= 0``).  ``pow`` is a binary op; ``powC`` (``|a|^C``)
+        and ``expC`` (``exp(C*a)``) are unary ops with a free constant.
+    refine_max_free_consts:
+        Layer-2 refinement's limit (``optimize_constants(max_free_consts=)``),
+        distinct from the search's ``search_max_free_consts``.
+    score_metric, metric_q:
+        Besides the 0.9 metrics, ``"minimax"`` (max ``|r|``), ``"lp"`` (the
+        ``metric_q``-norm, default 8) and ``"max_rel"``, plus any name added
+        with :func:`register_metric`.
+    boost_mode:
+        ``"additive"``; ``"multiplicative"`` (a product of factors, each fitted
+        on ``y / y_hat`` with weights ``y_hat**2`` and polished jointly); or
+        ``"log_multiplicative"`` (additive boosting on ``log|y|``).
+    template:
+        A sympy skeleton with free constants ``C`` and holes
+        ``G1(x1, x3)``, ``G2``, ... that the policy fills; see
+        :mod:`nsr_engine.templates`.  Runs as a single fit.
+    evaluator, on_iteration, candidate_filter:
+        Supported extension points; see :mod:`nsr_engine.hooks`.
+    diversity_bonus:
+        Reward bonus for a token structure not yet seen in the lambda run.
+    min_len:
+        Minimum sequence length in boosting rounds 2 and later.
     """
 
     def __init__(
@@ -1315,6 +1698,26 @@ class NSREngine:
         boosting_max_rounds: int = 3,
         boosting_min_gain: float = 0.02,
         boosting_term_selection: str = "elbow",
+        const_mode: str = "fixed",
+        prune_constant_subtrees: bool = True,
+        const_fit_rows: int = 600,
+        const_fit_max_nfev: int | None = None,
+        search_max_free_consts: int = 6,
+        n_random_starts: int = 0,
+        const_optimizer: Callable[..., Any] | None = None,
+        const_early_exit: bool = True,
+        const_screen_starts: tuple[float, ...] = (3.0, -3.0),
+        n_jobs: int = 1,
+        pow_domain: str = "abs",
+        refine_max_free_consts: int = 12,
+        metric_q: float = _DEFAULT_METRIC_Q,
+        boost_mode: str = "additive",
+        template: str | None = None,
+        evaluator: Any = None,
+        on_iteration: Callable[..., Any] | None = None,
+        candidate_filter: Callable[[tuple[str, ...]], bool] | None = None,
+        diversity_bonus: float = 0.0,
+        min_len: int | None = None,
     ) -> None:
         if not _TORCH_AVAILABLE:
             raise ImportError(
@@ -1350,9 +1753,54 @@ class NSREngine:
             supported = ", ".join(repr(sel) for sel in _TERM_SELECTIONS)
             raise ValueError(f"boosting_term_selection must be one of: {supported}")
         score_metric = score_metric.lower()
-        if score_metric not in _SCORE_METRICS:
-            supported = ", ".join(repr(m) for m in _SCORE_METRICS)
+        if not _known_metric(score_metric):
+            supported = ", ".join(
+                repr(m) for m in (*_SCORE_METRICS, *_EXTRA_SCORE_METRICS, *_CUSTOM_METRICS)
+            )
             raise ValueError(f"score_metric must be one of: {supported}")
+        const_mode = const_mode.lower()
+        if const_mode not in _CONST_MODES:
+            raise ValueError(f"const_mode must be one of {_CONST_MODES} (got {const_mode!r})")
+        if pow_domain not in ("abs", "positive"):
+            raise ValueError(f"pow_domain must be 'abs' or 'positive' (got {pow_domain!r})")
+        if boost_mode not in _BOOST_MODES:
+            raise ValueError(f"boost_mode must be one of {_BOOST_MODES} (got {boost_mode!r})")
+        if const_fit_rows < 2:
+            raise ValueError(f"const_fit_rows must be >= 2 (got {const_fit_rows})")
+        if search_max_free_consts < 0:
+            raise ValueError("search_max_free_consts must be >= 0")
+        if n_random_starts < 0:
+            raise ValueError("n_random_starts must be >= 0")
+        if n_jobs < 1:
+            raise ValueError(f"n_jobs must be >= 1 (got {n_jobs})")
+        if (const_mode != "fixed" or template is not None) and const_optimizer is None:
+            try:
+                import scipy.optimize  # noqa: F401
+            except ImportError as exc:
+                raise ImportError(
+                    "free constants (const_mode='free'/'both' or a template) fit "
+                    "with scipy: pip install 'nsr-engine[refine]'"
+                ) from exc
+        if metric_q <= 0:
+            raise ValueError(f"metric_q must be > 0 (got {metric_q})")
+        if diversity_bonus < 0:
+            raise ValueError("diversity_bonus must be >= 0")
+        if min_len is not None and not 1 <= min_len <= max_len:
+            raise ValueError(f"min_len must be in [1, max_len] (got {min_len})")
+        if binary_ops is not None:
+            unknown_b = [op for op in binary_ops if op not in _SUPPORTED_BINARY_OPS]
+            if unknown_b:
+                raise ValueError(
+                    f"unsupported binary op(s): {', '.join(unknown_b)}. "
+                    f"Supported binary ops: {', '.join(_SUPPORTED_BINARY_OPS)}"
+                )
+        if unary_ops is not None:
+            param_ops = [op for op in unary_ops if op in _PARAM_UNARY_OPS]
+            if param_ops and const_mode == "fixed":
+                raise ValueError(
+                    f"{', '.join(param_ops)} carry a free constant and need "
+                    "const_mode='free' or 'both'"
+                )
         scale_mode = scale_mode.lower()
         if scale_mode not in _SCALE_MODES:
             supported = ", ".join(repr(m) for m in _SCALE_MODES)
@@ -1393,7 +1841,10 @@ class NSREngine:
         self.front_path_: Path | None = None
         self.binary_ops = tuple(binary_ops) if binary_ops is not None else _BINARY_OPS
         if unary_ops is not None:
-            unknown = [op for op in unary_ops if op not in _SUPPORTED_UNARY_OPS]
+            unknown = [
+                op for op in unary_ops
+                if op not in _SUPPORTED_UNARY_OPS and op not in _PARAM_UNARY_OPS
+            ]
             if unknown:
                 supported = ", ".join(_SUPPORTED_UNARY_OPS)
                 raise ValueError(
@@ -1401,7 +1852,15 @@ class NSREngine:
                     f"Supported unary ops: {supported}"
                 )
         self.unary_ops = tuple(unary_ops) if unary_ops is not None else _UNARY_OPS
-        self.const_tokens = tuple(const_tokens) if const_tokens is not None else _CONST_TOKENS
+        base_consts = tuple(const_tokens) if const_tokens is not None else _CONST_TOKENS
+        if const_mode == "free":
+            self.const_tokens: tuple[str, ...] = (_FREE_CONST_TOKEN,)
+        elif const_mode == "both":
+            self.const_tokens = tuple(
+                t for t in base_consts if t != _FREE_CONST_TOKEN
+            ) + (_FREE_CONST_TOKEN,)
+        else:
+            self.const_tokens = base_consts
         self.device_str = device
         self.step_subsample_size = step_subsample_size
         self.standardize = standardize
@@ -1430,6 +1889,45 @@ class NSREngine:
         self.boosting_max_rounds = boosting_max_rounds
         self.boosting_min_gain = boosting_min_gain
         self.boosting_term_selection = boosting_term_selection
+        self.const_mode = const_mode
+        self.prune_constant_subtrees = prune_constant_subtrees
+        self.const_fit_rows = const_fit_rows
+        self.const_fit_max_nfev = const_fit_max_nfev
+        self.search_max_free_consts = search_max_free_consts
+        self.n_random_starts = n_random_starts
+        self.const_optimizer = const_optimizer
+        self.const_early_exit = const_early_exit
+        self.const_screen_starts = tuple(const_screen_starts)
+        self.n_jobs = n_jobs
+        self.pow_domain = pow_domain
+        self.refine_max_free_consts = refine_max_free_consts
+        self.metric_q = float(metric_q)
+        self.boost_mode = boost_mode
+        self.template = template
+        self.evaluator = evaluator
+        self.on_iteration = on_iteration
+        self.candidate_filter = candidate_filter
+        self.diversity_bonus = float(diversity_bonus)
+        self.min_len = min_len
+        # Set per boosting round by `_round_engine`: `min_len` only binds in
+        # rounds after the first.
+        self._min_len_active: int | None = None
+        # Per-fit state of the free-constant machinery (reset by every fit).
+        self._theta_cache: dict[tuple[str, ...], tuple[float, ...]] = {}
+        self._programs: dict[tuple[str, ...], Any] = {}
+        self._template_obj: Any = None
+        self._fit_weights: np.ndarray | None = None
+        from nsr_engine.freeconst import FitStats
+
+        self.const_fit_stats_ = FitStats()
+        if score_metric in _WORST_CASE_METRICS and step_subsample_size is not None:
+            print(
+                f"[nsr] warning: score_metric={score_metric!r} is a worst-case "
+                f"metric; on a random step subsample of {step_subsample_size} "
+                "rows it changes every iteration and is too noisy to drive the "
+                "policy. step_subsample_size=None is recommended.",
+                flush=True,
+            )
         self.boost_rounds_: list[dict[str, Any]] = []
         self.boost_terms_: list[tuple[Any, int]] = []
         self._feat_mean: dict[str, float] | None = None
@@ -1573,7 +2071,19 @@ class NSREngine:
                 out[col] = (arr - mean[col]) / std[col]  # type: ignore[index]
         return out
 
-    def _score(self, pred: np.ndarray, y: np.ndarray) -> float | None:
+    def _score(
+        self, pred: np.ndarray, y: np.ndarray, w: np.ndarray | None = None
+    ) -> float | None:
+        if w is not None:
+            pred = np.asarray(pred, dtype=np.float64)
+            y = np.asarray(y, dtype=np.float64)
+            b0, b1 = 0.0, 1.0
+            if self.affine_reward:
+                fit = self._weighted_affine(pred, y, w)
+                if fit is None:
+                    return None
+                b0, b1 = fit
+            return self._weighted_metric(y - (b0 + b1 * pred), y, w)
         if self.affine_reward:
             res = _affine_residual(pred, y)
             if res is None:
@@ -1584,7 +2094,235 @@ class NSREngine:
             )
         else:
             resid = np.asarray(y, dtype=np.float64) - np.asarray(pred, dtype=np.float64)
-        return _metric_from_residuals(resid, self.score_metric, y=y, n_params=1)
+        return _metric_from_residuals(
+            resid, self.score_metric, y=y, n_params=1,
+            **_q_kw(self.score_metric, self.metric_q),
+        )
+
+    # ------------------------------------------------------------------
+    # Free constants / compiled evaluation (new in 0.10.0)
+    # ------------------------------------------------------------------
+
+    @property
+    def _compiled(self) -> bool:
+        """Whether candidates go through the compile-once evaluator.
+
+        Off under every default, so a default fit runs the legacy float32
+        evaluator untouched and reproduces earlier fronts bit for bit.
+        """
+        return (
+            self.const_mode != "fixed"
+            or self.template is not None
+            or self.evaluator is not None
+            or _POW_TOKEN in self.binary_ops
+            or self._fit_weights is not None
+        )
+
+    def _reset_fit_state(self, features: list[str]) -> None:
+        from nsr_engine.freeconst import FitStats
+
+        self._features = list(features)
+        self._fit_weights = None
+        self._theta_cache = {}
+        self._programs = {}
+        self.const_fit_stats_ = FitStats()
+        self._template_obj = None
+        if self.template is not None:
+            from nsr_engine.templates import parse_template
+
+            self._template_obj = parse_template(self.template, features)
+
+    def _library(self, features: list[str], device: "torch.device") -> _TokenLibrary:
+        prune = self.prune_constant_subtrees and self.const_mode != "fixed"
+        if prune:
+            pair_ops: tuple[str, ...] = tuple(self.binary_ops)
+        else:
+            # `pow` of two constants is a constant: always pruned.
+            pair_ops = (_POW_TOKEN,) if _POW_TOKEN in self.binary_ops else ()
+        tmpl = self._template_obj
+        return _make_library(
+            features, self.binary_ops, self.unary_ops, self.const_tokens, device,
+            prune_constants=prune,
+            pair_rule_ops=pair_ops,
+            hole_vars=tmpl.hole_vars if tmpl is not None else None,
+        )
+
+    def _complexity_of(self, tokens: tuple[str, ...]) -> int:
+        """Node count: one per token (``C`` and ``pow`` included), plus the template."""
+        extra = self._template_obj.n_nodes if self._template_obj is not None else 0
+        return len(tokens) + extra
+
+    def _compile(self, key: tuple[str, ...]) -> Any:
+        if key in self._programs:
+            return self._programs[key]
+        from nsr_engine.freeconst import compile_prefix
+
+        compile_fn = None
+        if self.evaluator is not None:
+            compile_fn = self.evaluator.compile
+        if self._template_obj is not None:
+            from nsr_engine.templates import compile_template
+
+            prog = compile_template(
+                self._template_obj, key,
+                unary=set(self.unary_ops),
+                features=self._features,
+                pow_domain=self.pow_domain,
+                compile_fn=compile_fn,
+            )
+        elif compile_fn is not None:
+            prog = compile_fn(key)
+        else:
+            prog = compile_prefix(key, features=self._features, pow_domain=self.pow_domain)
+        self._programs[key] = prog
+        return prog
+
+    def _max_nfev(self, m: int) -> int:
+        if self.const_fit_max_nfev is not None:
+            return int(self.const_fit_max_nfev)
+        return 60 * (m + 1)
+
+    def _starts(self, key: tuple[str, ...], m: int) -> list[np.ndarray]:
+        import zlib
+
+        from nsr_engine.freeconst import default_starts
+
+        # Seeded from the token sequence, not Python's salted `hash`, so the
+        # random starts -- and so the fit -- do not depend on the batch order,
+        # on `n_jobs`, or on the interpreter run.
+        seed = (zlib.crc32(" ".join(key).encode()) + self.random_state) % (2 ** 32)
+        return default_starts(m, self.n_random_starts, np.random.default_rng(seed))
+
+    def _fit_theta(
+        self,
+        key: tuple[str, ...],
+        prog: Any,
+        arrays: dict[str, np.ndarray],
+        y: np.ndarray,
+        *,
+        starts: list[np.ndarray] | None = None,
+        max_nfev: int | None = None,
+        early_exit_mse: float | None = None,
+    ) -> tuple[float, ...]:
+        """Fit one candidate's free constants; counts into ``const_fit_stats_``."""
+        import time
+
+        from nsr_engine.freeconst import fit_theta
+
+        m = prog.n_params
+        stats = self.const_fit_stats_
+        if m > self.search_max_free_consts or not hasattr(prog, "evaluate_jac"):
+            # Too many to fit (or a custom evaluator without a Jacobian):
+            # scored at theta = 1 and counted.
+            stats.n_flagged += 1
+            return tuple([1.0] * m)
+        t0 = time.perf_counter()
+        n_solve = None
+        tol = 1e-10                  # exact scoring: the reported constants
+        if starts is None:           # in-search fit: a reward, not a report
+            starts = self._starts(key, m) + [
+                np.full(m, float(c)) for c in self.const_screen_starts
+            ]
+            n_solve = 2
+            tol = 1e-6
+        theta, _, early = fit_theta(
+            prog, arrays, y,
+            weights=arrays.get(_WEIGHT_KEY),
+            n_solve=n_solve,
+            tol=tol,
+            starts=starts,
+            max_nfev=max_nfev if max_nfev is not None else self._max_nfev(m),
+            affine=self.affine_reward,
+            early_exit_mse=early_exit_mse,
+            optimizer=self.const_optimizer,
+        )
+        stats.seconds += time.perf_counter() - t0
+        stats.n_fits += 1
+        stats.n_early_exit += int(early)
+        return tuple(float(t) for t in theta)
+
+    def _fit_rows(
+        self, arrays: dict[str, np.ndarray], y: np.ndarray, cap: int
+    ) -> tuple[dict[str, np.ndarray], np.ndarray]:
+        """A fixed, evenly spaced float64 subset of the finite-target rows."""
+        fin = np.flatnonzero(np.isfinite(y))
+        if fin.size > cap:
+            fin = fin[np.linspace(0, fin.size - 1, cap).round().astype(np.int64)]
+        sub = {c: np.asarray(a[fin], dtype=np.float64) for c, a in arrays.items()}
+        return sub, np.asarray(y[fin], dtype=np.float64)
+
+    def _early_exit_mse(
+        self, prev_q: float | None, lam: float, n_tokens: int, scale: float
+    ) -> float | None:
+        """MSE above which a candidate cannot reach last iteration's elite.
+
+        Reward is ``1/(1 + loss/scale) - penalty (+ bonus)``; solved for the
+        loss at which it equals ``prev_q``.  Only defined for ``mse``, the one
+        metric the variable-projection fit optimises directly.  A factor-2
+        margin allows for a 10-evaluation fit that has not yet converged.
+        """
+        if (
+            not self.const_early_exit
+            or prev_q is None
+            or self.score_metric != "mse"
+            or self._fit_weights is not None
+        ):
+            return None
+        penalty = lam * n_tokens
+        if self.lambda_relative:
+            penalty /= max(1, self.max_len)
+        denom = prev_q + penalty - self.diversity_bonus
+        if denom <= 0.0 or denom >= 1.0:
+            return None
+        return 2.0 * scale * (1.0 / denom - 1.0)
+
+    def _fit_new_keys(
+        self,
+        keys: list[tuple[str, ...]],
+        arrays: dict[str, np.ndarray],
+        y: np.ndarray,
+        lam: float,
+        prev_q: float | None,
+        scale: float,
+    ) -> None:
+        """Fit the batch's new parameter-bearing sequences, optionally in parallel."""
+        jobs = []
+        for key in keys:
+            prog = self._compile(key)
+            if prog is None or prog.n_params == 0:
+                continue
+            jobs.append((key, prog))
+        if not jobs:
+            return
+        fit_arrays, fit_y = self._fit_rows(arrays, y, self.const_fit_rows)
+
+        def one(job: tuple[tuple[str, ...], Any]) -> tuple[float, ...]:
+            key, prog = job
+            return self._fit_theta(
+                key, prog, fit_arrays, fit_y,
+                early_exit_mse=self._early_exit_mse(prev_q, lam, len(key), scale),
+            )
+
+        if self.n_jobs > 1 and len(jobs) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=self.n_jobs) as pool:
+                thetas = list(pool.map(one, jobs))
+        else:
+            thetas = [one(job) for job in jobs]
+        for (key, _), theta in zip(jobs, thetas):
+            self._theta_cache[key] = theta
+
+    def _predict_candidate(
+        self, key: tuple[str, ...], arrays: dict[str, np.ndarray], n: int
+    ) -> tuple[np.ndarray | None, tuple[float, ...] | None]:
+        prog = self._compile(key)
+        if prog is None:
+            return None, None
+        theta = self._theta_cache.get(key) if prog.n_params else None
+        if prog.n_params and theta is None:
+            theta = tuple([1.0] * prog.n_params)
+        return prog.evaluate(arrays, theta, n), theta
 
     @staticmethod
     def _warn_negative_columns(X: pd.DataFrame) -> None:
@@ -1600,8 +2338,19 @@ class NSREngine:
     # In-memory fit
     # ------------------------------------------------------------------
 
-    def fit(self, X: pd.DataFrame, y: pd.Series) -> ParetoFront:
+    def fit(
+        self, X: pd.DataFrame, y: pd.Series, sample_weight: Any = None
+    ) -> ParetoFront:
         """Fit and return the Pareto front.
+
+        ``sample_weight`` (new in 0.10.0) weights each row in the affine fit,
+        the constant fit and the score: the search then minimises
+        ``sum w * (y - b0 - b1*expr)**2``.  It is exact for ``mse``/``rmse``
+        and applied as ``sqrt(w)``-scaled residuals for the other metrics.  It
+        needs a single fit (``boosting=False``) and turns off the post-fit
+        constant refinement, which is unweighted.  Multiplicative boosting
+        uses it to fit a ratio ``y / y_hat`` with weights ``y_hat**2``, which
+        is the same as fitting ``y`` itself.
 
         Residual boosting is **on by default**.  Round 1 is an ordinary fit;
         each later round trains a fresh policy on the residual its predecessors
@@ -1616,8 +2365,26 @@ class NSREngine:
         also routed there: one round would return the round's elbow alone,
         which is a strictly smaller front than the same search un-boosted.
         """
-        if not self.boosting or self.boosting_max_rounds < 2:
+        weights = None
+        if sample_weight is not None:
+            weights = np.asarray(sample_weight, dtype=np.float64).ravel()
+            if weights.size != len(y):
+                raise ValueError("sample_weight must have one entry per row")
+            if np.any(weights < 0) or not np.all(np.isfinite(weights)):
+                raise ValueError("sample_weight must be finite and non-negative")
+            if self.boosting and self.boosting_max_rounds >= 2:
+                raise ValueError("sample_weight needs a single fit (boosting=False)")
+        if self.template is not None and self.boosting and self.boosting_max_rounds >= 2:
+            # Later rounds would fit the template to a residual, which is not
+            # what a stated structure means.
+            print("[nsr] note: template set -- running a single fit, not boosting",
+                  flush=True)
             front = self._fit_single(X, y)
+        elif not self.boosting or self.boosting_max_rounds < 2:
+            front = (
+                self._fit_single(X, y) if weights is None
+                else self._fit_single(X, y, weights=weights)
+            )
         else:
             front = self._fit_boosted(X, y)
         self._save_front(front, X, y)
@@ -1625,7 +2392,7 @@ class NSREngine:
 
     def _fit_boosted(self, X: pd.DataFrame, y: pd.Series) -> ParetoFront:
         """Greedy additive boosting over fresh per-round engines (layer 1)."""
-        from nsr_engine.boosting import _RESIDUAL_METRICS, ResidualBoostedNSR
+        from nsr_engine.boosting import ResidualBoostedNSR, _residual_metric_ok
 
         # The booster measures rounds in the engine's own metric wherever it can
         # drive the acceptance rule, which as of 0.9.0 is every score metric but
@@ -1633,7 +2400,7 @@ class NSREngine:
         # metric the booster cannot use, the rounds are scored in MSE and a
         # front mixing the two would be meaningless — so the round-1 front is
         # not merged in that case.
-        metrics_agree = self.score_metric in _RESIDUAL_METRICS
+        metrics_agree = _residual_metric_ok(self.score_metric)
         round_fronts: list[ParetoFront] = []
 
         booster = ResidualBoostedNSR(
@@ -1642,6 +2409,8 @@ class NSREngine:
             min_gain=self.boosting_min_gain,
             term_selection=self.boosting_term_selection,
             residual_metric=self.score_metric if metrics_agree else "mse",
+            mode=self.boost_mode,
+            metric_q=self.metric_q,
         )
         boosted = booster.fit(X, y)
         # Kept for callers that want the terms — `joint_refit_prune` (layer 3)
@@ -1657,6 +2426,11 @@ class NSREngine:
             )
 
         if not round_fronts:
+            return boosted
+        if self.boost_mode != "additive":
+            # The boosted points are products; round 1's front is a fit of y
+            # (ratio mode) or of log|y| (log mode) on its own and is kept out,
+            # so the returned front is the cumulative products.
             return boosted
         if not metrics_agree:
             print(
@@ -1695,15 +2469,27 @@ class NSREngine:
             engine.cache_prefix = f"{self.cache_prefix}_round{round_idx}"
         engine.boost_rounds_ = []
         engine.boost_terms_ = []
+        # `min_len` binds only after round 1, which must stay a plain fit.
+        engine._min_len_active = self.min_len if round_idx >= 2 else None
+        # Free-constant caches are per round: the target differs between
+        # rounds, so a theta fitted in one is wrong in the next.
+        engine._theta_cache = {}
+        engine._programs = {}
         # Standardization stats belong to the round that computes them.
         engine._feat_mean = None
         engine._feat_std = None
         return engine
 
-    def _fit_single(self, X: pd.DataFrame, y: pd.Series) -> ParetoFront:
+    def _fit_single(
+        self, X: pd.DataFrame, y: pd.Series, weights: np.ndarray | None = None
+    ) -> ParetoFront:
         """Train the NSR policy for each lambda and return the pooled Pareto front."""
         self._warn_negative_columns(X)
         features = list(X.columns)
+        self._reset_fit_state(features)
+        if weights is not None:
+            mean_w = float(weights.mean()) if weights.size else 1.0
+            self._fit_weights = weights / (mean_w if mean_w > 0 else 1.0)
 
         arrays = {
             col: X[col].to_numpy(dtype=np.float32, copy=True) for col in features
@@ -1711,6 +2497,13 @@ class NSREngine:
         if self.standardize:
             self._set_stats_from_arrays(arrays)
             arrays = self._standardize_arrays(arrays, inplace=True)
+        if self._template_obj is not None:
+            from nsr_engine.templates import RAW_PREFIX
+
+            for col in features:
+                arrays[RAW_PREFIX + col] = X[col].to_numpy(dtype=np.float32, copy=True)
+        if self._fit_weights is not None:
+            arrays[_WEIGHT_KEY] = self._fit_weights
         y_arr = y.to_numpy(dtype=np.float64)
         n_rows = len(y_arr)
 
@@ -1720,15 +2513,13 @@ class NSREngine:
 
         device = self._resolve_device()
         print(f"[nsr] device={device}", flush=True)
-        lib = _make_library(
-            features, self.binary_ops, self.unary_ops, self.const_tokens, device
-        )
+        lib = self._library(features, device)
 
         subsample = (
             self.step_subsample_size is not None
             and self.step_subsample_size < n_rows
         )
-        y_score_scale_full = _target_metric_scale(y_arr[np.isfinite(y_arr)], self.score_metric)
+        y_score_scale_full = self._step_scale(y_arr, arrays.get(_WEIGHT_KEY))
 
         # Per-iteration row draw.  ``np.random.choice(arr, k, replace=False)`` is
         # O(n_rows): it permutes the entire index array to take k of them.  At
@@ -1767,8 +2558,14 @@ class NSREngine:
                 idx = subsample_rng.choice(n_rows, size=k, replace=False)
             step_arrays = {col: arr[idx] for col, arr in arrays.items()}
             step_y = y_arr[idx]
+            if _WEIGHT_KEY in step_arrays:
+                return step_arrays, step_y, self._step_scale(
+                    step_y, step_arrays[_WEIGHT_KEY]
+                )
             finite_y = step_y[np.isfinite(step_y)]
-            return step_arrays, step_y, _target_metric_scale(finite_y, self.score_metric)
+            return step_arrays, step_y, _target_metric_scale(
+                finite_y, self.score_metric, **_q_kw(self.score_metric, self.metric_q)
+            )
 
         pool = self._sweep_lambdas(lib, sample_step, device)
         if not pool:
@@ -1783,12 +2580,176 @@ class NSREngine:
             f"({n_rows:,} rows, prefilter_metric={self.prefilter_metric}) …",
             flush=True,
         )
-        exact = self._exact_eval_arrays(candidates, arrays, y_arr)
+        if self._compiled:
+            # Free constants are refitted, and everything scored, in float64 so
+            # the printed equation reproduces the reported score.
+            exact = self._exact_eval_compiled(
+                candidates, self._float64_arrays(X), y_arr
+            )
+        else:
+            exact = self._exact_eval_arrays(candidates, arrays, y_arr)
         if self.prefilter_metric == "exact":
             exact = self._truncate_exact_per_complexity(
                 exact, self.prefilter_per_complexity
             )
-        return self._maybe_refine(front=self._assemble_front(exact), X=X, y=y)
+        front = self._assemble_front(exact)
+        if self._fit_weights is not None:
+            # Layer-2 refinement is unweighted; it would re-rank by another
+            # objective than the one these scores are in.
+            return front
+        return self._maybe_refine(front=front, X=X, y=y)
+
+    def _step_scale(self, y: np.ndarray, w: np.ndarray | None) -> float:
+        """Reward normaliser: the score of the best constant model."""
+        fin = np.isfinite(y)
+        if w is None:
+            return _target_metric_scale(
+                y[fin], self.score_metric, **_q_kw(self.score_metric, self.metric_q)
+            )
+        yf, wf = y[fin], np.asarray(w, dtype=np.float64)[fin]
+        sw = float(wf.sum())
+        if yf.size == 0 or sw <= 0:
+            return 1.0
+        resid = yf - float(wf @ yf) / sw
+        val = _metric_to_loss(self._weighted_metric(resid, yf, wf), self.score_metric)
+        return max(val, _METRIC_EPS) if math.isfinite(val) else 1.0
+
+    def _weighted_metric(self, resid: np.ndarray, y: np.ndarray, w: np.ndarray) -> float:
+        mean_w = float(np.mean(w)) if w.size else 1.0
+        scaled = np.sqrt(w / (mean_w if mean_w > 0 else 1.0)) * resid
+        return _metric_from_residuals(
+            scaled, self.score_metric, y=y, n_params=1,
+            **_q_kw(self.score_metric, self.metric_q),
+        )
+
+    @staticmethod
+    def _weighted_affine(
+        pred: np.ndarray, y: np.ndarray, w: np.ndarray
+    ) -> tuple[float, float] | None:
+        """Weighted least-squares ``b0, b1`` of ``y ~ b0 + b1 * pred``."""
+        sw = float(w.sum())
+        if pred.size < 2 or sw <= 0:
+            return None
+        with np.errstate(over="ignore", invalid="ignore"):
+            return NSREngine._weighted_affine_inner(pred, y, w, sw)
+
+    @staticmethod
+    def _weighted_affine_inner(
+        pred: np.ndarray, y: np.ndarray, w: np.ndarray, sw: float
+    ) -> tuple[float, float] | None:
+        mp = float(w @ pred) / sw
+        my = float(w @ y) / sw
+        pc = pred - mp
+        var_p = float(w @ (pc * pc))
+        if var_p < 1e-18:
+            return my, 0.0
+        b1 = float(w @ (pc * (y - my))) / var_p
+        return my - b1 * mp, b1
+
+    def _float64_arrays(self, X: pd.DataFrame) -> dict[str, np.ndarray]:
+        """Scaled float64 feature arrays (plus raw copies under a template)."""
+        raw = {c: X[c].to_numpy(dtype=np.float64, copy=True) for c in X.columns}
+        out = self._standardize_arrays(dict(raw)) if self.standardize else dict(raw)
+        out = {c: np.asarray(a, dtype=np.float64) for c, a in out.items()}
+        if self._template_obj is not None:
+            from nsr_engine.templates import RAW_PREFIX
+
+            for c, a in raw.items():
+                out[RAW_PREFIX + c] = a
+        if self._fit_weights is not None:
+            out[_WEIGHT_KEY] = self._fit_weights
+        return out
+
+    def _exact_eval_compiled(
+        self,
+        candidates: list[_OOCExpr],
+        arrays: dict[str, np.ndarray],
+        y: np.ndarray,
+    ) -> list[tuple[_OOCExpr, float, float, float]]:
+        """Exact scoring for the compiled path: refit theta on all rows, then score.
+
+        Each candidate's constants are refitted on every finite row (capped at
+        ``_REFIT_SUBSAMPLE_ROWS``, evenly spaced), warm-started from the value
+        found during the search, with four times the search's evaluation
+        budget.  The refit can only improve on the warm start.  A candidate
+        with free constants that is then non-finite on any row with a finite
+        target is dropped with a counted warning: masking those rows here
+        would report a score the formula does not earn everywhere, and the
+        hole would reach boosting.
+        """
+        from dataclasses import replace
+
+        n = len(y)
+        y_finite = np.isfinite(y)
+        fit_arrays, fit_y = self._fit_rows(arrays, y, _REFIT_SUBSAMPLE_ROWS)
+        out: list[tuple[_OOCExpr, float, float, float]] = []
+        nan_row = (float("nan"), 0.0, 1.0)
+        dropped_before = self.const_fit_stats_.nonfinite_dropped
+        for cand in candidates:
+            prog = self._compile(cand.tokens)
+            if prog is None:
+                out.append((cand, *nan_row))
+                continue
+            theta = None
+            m = prog.n_params
+            if m:
+                start = cand.theta if cand.theta is not None else (1.0,) * m
+                if m > self.search_max_free_consts:
+                    theta = tuple(start)
+                else:
+                    theta = self._fit_theta(
+                        cand.tokens, prog, fit_arrays, fit_y,
+                        starts=[np.asarray(start, dtype=np.float64)],
+                        max_nfev=4 * self._max_nfev(m),
+                    )
+                cand = replace(cand, theta=theta)
+            pred = prog.evaluate(arrays, theta, n)
+            if pred is None:
+                out.append((cand, *nan_row))
+                continue
+            finite_pred = np.isfinite(pred)
+            if m and bool(np.any(y_finite & ~finite_pred)):
+                self.const_fit_stats_.nonfinite_dropped += 1
+                out.append((cand, *nan_row))
+                continue
+            mask = y_finite & finite_pred
+            if int(mask.sum()) < 2:
+                out.append((cand, *nan_row))
+                continue
+            pm = np.asarray(pred[mask], dtype=np.float64)
+            ym = y[mask]
+            wm = arrays[_WEIGHT_KEY][mask] if _WEIGHT_KEY in arrays else None
+            b0, b1 = 0.0, 1.0
+            if self.affine_reward:
+                if wm is not None:
+                    wfit = self._weighted_affine(pm, ym, wm)
+                    if wfit is None:
+                        out.append((cand, *nan_row))
+                        continue
+                    b0, b1 = wfit
+                else:
+                    fit = _affine_residual(pm, ym)
+                    if fit is None:
+                        out.append((cand, *nan_row))
+                        continue
+                    _, b0, b1 = fit
+            resid = ym - (b0 + b1 * pm)
+            if wm is not None:
+                score = self._weighted_metric(resid, ym, wm)
+            else:
+                score = _metric_from_residuals(
+                    resid, self.score_metric, y=ym, n_params=1,
+                    **_q_kw(self.score_metric, self.metric_q),
+                )
+            out.append((cand, score, b0, b1))
+        dropped = self.const_fit_stats_.nonfinite_dropped - dropped_before
+        if dropped:
+            print(
+                f"[nsr] warning: dropped {dropped} candidate(s) whose fitted "
+                "constants make them non-finite on some rows",
+                flush=True,
+            )
+        return out
 
     # ------------------------------------------------------------------
     # Out-of-core fit (full-set training over an on-disk memmap)
@@ -1822,6 +2783,13 @@ class NSREngine:
 
         if train_hi - train_lo < 2:
             raise ValueError("fit_memmap: train range too small")
+        if self.template is not None:
+            raise NotImplementedError("templates are only supported by fit(), not fit_memmap()")
+        if self.score_metric in _CUSTOM_METRICS:
+            raise ValueError(
+                f"score_metric={self.score_metric!r} is a registered custom metric, "
+                "which fit_memmap cannot stream; use fit()"
+            )
         step_n = self.step_subsample_size or 50_000
         step_n = min(step_n, train_hi - train_lo)
         per_complexity = (
@@ -1840,9 +2808,8 @@ class NSREngine:
             f"score_metric={self.score_metric}",
             flush=True,
         )
-        lib = _make_library(
-            features, self.binary_ops, self.unary_ops, self.const_tokens, device
-        )
+        self._reset_fit_state(features)
+        lib = self._library(features, device)
 
         if self.standardize:
             print(
@@ -1857,7 +2824,9 @@ class NSREngine:
             step_arrays, step_y = store.gather(idx)
             step_arrays = self._standardize_arrays(step_arrays, inplace=True)
             finite_y = step_y[np.isfinite(step_y)]
-            return step_arrays, step_y, _target_metric_scale(finite_y, self.score_metric)
+            return step_arrays, step_y, _target_metric_scale(
+                finite_y, self.score_metric, **_q_kw(self.score_metric, self.metric_q)
+            )
 
         pool = self._sweep_lambdas(lib, sample_step, device)
         if not pool:
@@ -1983,6 +2952,11 @@ class NSREngine:
         pqt_heap: list[tuple[float, int, tuple[str, ...]]] = []
         pqt_seen: set[tuple[str, ...]] = set()
         pqt_counter = 0
+        # 0.10.0 state, inert under the defaults.
+        compiled = self._compiled
+        prev_q: float | None = None           # last iteration's elite reward
+        seen_skeletons: set[tuple[str, ...]] = set()
+        const_set = set(lib.vocab) & (set(self.const_tokens) | {_FREE_CONST_TOKEN})
 
         for iteration in range(self.n_iters):
             step_arrays, step_y, step_score_scale = sample_step()
@@ -1992,7 +2966,21 @@ class NSREngine:
             sequences, seq_log_probs, entropies = _sample_batch(
                 policy, lib, self.batch_size, self.max_len, device,
                 constrain=self.grammar_constraints,
+                min_len=self._min_len_active,
             )
+
+            if compiled:
+                new_keys = []
+                for tokens in sequences:
+                    key = tuple(tokens)
+                    if key in self._theta_cache or key in new_keys:
+                        continue
+                    if self.candidate_filter is not None and not self.candidate_filter(key):
+                        continue
+                    new_keys.append(key)
+                self._fit_new_keys(
+                    new_keys, step_arrays, step_y, lam, prev_q, step_score_scale
+                )
 
             iter_rewards: dict[tuple[str, ...], float] = {}
             rewards: list[float] = []
@@ -2003,11 +2991,21 @@ class NSREngine:
                     continue
 
                 r = -1.0
-                pred = _eval_prefix_numpy(tokens, step_arrays, step_n)
+                theta: tuple[float, ...] | None = None
+                if self.candidate_filter is not None and not self.candidate_filter(key):
+                    pred = None
+                elif compiled:
+                    pred, theta = self._predict_candidate(key, step_arrays, step_n)
+                else:
+                    pred = _eval_prefix_numpy(tokens, step_arrays, step_n)
                 if pred is not None:
                     valid_mask = step_y_finite & np.isfinite(pred)
                     if valid_mask.sum() >= 2:
-                        score_val = self._score(pred[valid_mask], step_y[valid_mask])
+                        step_w = step_arrays.get(_WEIGHT_KEY) if compiled else None
+                        score_val = self._score(
+                            pred[valid_mask], step_y[valid_mask],
+                            None if step_w is None else step_w[valid_mask],
+                        )
                         if score_val is not None:
                             score_loss = _metric_to_loss(score_val, self.score_metric)
                             normalized_score = score_loss / step_score_scale
@@ -2015,11 +3013,22 @@ class NSREngine:
                             if self.lambda_relative:
                                 penalty /= max(1, self.max_len)
                             r = 1.0 / (1.0 + normalized_score) - penalty
+                            if self.diversity_bonus > 0.0:
+                                skeleton = tuple(
+                                    "#c" if t in const_set else t for t in key
+                                )
+                                if skeleton not in seen_skeletons:
+                                    seen_skeletons.add(skeleton)
+                                    r += self.diversity_bonus
                             if key not in discovered or score_loss < discovered[key].approx_mse:
                                 discovered[key] = _OOCExpr(
                                     tokens=key,
-                                    complexity=len(tokens),
+                                    complexity=(
+                                        self._complexity_of(key) if compiled
+                                        else len(tokens)
+                                    ),
                                     approx_mse=score_loss,
+                                    theta=theta,
                                 )
                 iter_rewards[key] = r
                 rewards.append(r)
@@ -2100,6 +3109,7 @@ class NSREngine:
                     pqt_logp = _sequence_log_probs(
                         policy, lib, pqt_seqs, self.max_len, device,
                         constrain=self.grammar_constraints,
+                        min_len=self._min_len_active,
                     )
                     loss = loss + pqt_w * (-pqt_logp.mean())
 
@@ -2112,11 +3122,35 @@ class NSREngine:
             valid_np = np.array(rewards)
             valid_r = valid_np[valid_np > -0.5]
             mean_r = valid_r.mean() if len(valid_r) else float("nan")
+            fit_note = ""
+            if compiled:
+                st = self.const_fit_stats_
+                fit_note = (
+                    f"  const_fits={st.n_fits} (early_exit={st.n_early_exit})"
+                    f"  fit_time={st.seconds:.1f}s"
+                )
+                if len(valid_r) >= 2:
+                    prev_q = float(np.quantile(valid_r, 1.0 - self.elite_frac))
             hb.beat(
                 f"iter {iteration + 1}/{self.n_iters}  "
-                f"pool={len(discovered)}  mean_reward={mean_r:.4f}",
+                f"pool={len(discovered)}  mean_reward={mean_r:.4f}{fit_note}",
                 force=(iteration == 0),
             )
+            if self.on_iteration is not None:
+                self.on_iteration(
+                    self,
+                    iteration,
+                    {
+                        "lambda": lam,
+                        "seed": seed,
+                        "n_valid": int(len(valid_r)),
+                        "mean_reward": float(mean_r),
+                        "max_reward": float(valid_r.max()) if len(valid_r) else float("nan"),
+                        "pool_size": len(discovered),
+                        "n_const_fits": self.const_fit_stats_.n_fits,
+                        "const_fit_seconds": self.const_fit_stats_.seconds,
+                    },
+                )
 
         return discovered
 
@@ -2259,6 +3293,11 @@ class NSREngine:
         from nsr_engine._logging import Heartbeat
         from nsr_engine.memmap_store import chunk_ranges
 
+        compiled = self._compiled
+        programs: list[Any] = []
+        if compiled:
+            candidates, programs = self._refit_streaming(candidates, store, lo, hi)
+
         k_n = len(candidates)
         sp_ = np.zeros(k_n)
         sy = np.zeros(k_n)
@@ -2266,7 +3305,16 @@ class NSREngine:
         spy = np.zeros(k_n)
         syy = np.zeros(k_n)
         cnt = np.zeros(k_n, dtype=np.int64)
+        bad = np.zeros(k_n, dtype=np.int64)
         token_lists = [list(c.tokens) for c in candidates]
+
+        def predict(k: int, arrays: dict[str, np.ndarray], n: int) -> np.ndarray | None:
+            if not compiled:
+                return _eval_prefix_numpy(token_lists[k], arrays, n)
+            prog = programs[k]
+            if prog is None:
+                return None
+            return prog.evaluate(arrays, candidates[k].theta, n)
 
         ranges = chunk_ranges(lo, hi, chunk_rows)
         hb = Heartbeat(f"nsr-exact-{self.score_metric}", interval_s=20.0)
@@ -2276,10 +3324,12 @@ class NSREngine:
             n = stop - start
             y_finite = np.isfinite(y)
             for k, toks in enumerate(token_lists):
-                pred = _eval_prefix_numpy(toks, arrays, n)
+                pred = predict(k, arrays, n)
                 if pred is None:
                     continue
                 mask = y_finite & np.isfinite(pred)
+                if compiled and candidates[k].theta is not None:
+                    bad[k] += int((y_finite & ~np.isfinite(pred)).sum())
                 m = int(mask.sum())
                 if not m:
                     continue
@@ -2294,9 +3344,18 @@ class NSREngine:
             hb.beat(f"chunk {ci + 1}/{len(ranges)}  rows<= {stop:,}", force=(ci == 0))
 
         out: list[tuple[_OOCExpr, float, float, float]] = []
+        n_bad = int((bad > 0).sum())
+        if n_bad:
+            self.const_fit_stats_.nonfinite_dropped += n_bad
+            print(
+                f"[nsr] warning: dropped {n_bad} candidate(s) whose fitted "
+                "constants make them non-finite on some rows",
+                flush=True,
+            )
         for k, cand in enumerate(candidates):
             n = int(cnt[k])
-            if n < 2:
+            if n < 2 or bad[k]:
+                cnt[k] = 0
                 out.append((cand, float("nan"), 0.0, 1.0))
                 continue
             mean_p = sp_[k] / n
@@ -2343,10 +3402,13 @@ class NSREngine:
                     score = mse
                 out.append((cand, score, b0, b1))
 
-        if self.score_metric not in {"mae", "mape"}:
+        pass2 = {"mae", "mape", "minimax", "lp", "max_rel"}
+        if self.score_metric not in pass2:
             return out
 
         metric_sum = np.zeros(k_n)
+        rmax = np.full(k_n, -np.inf)
+        rmin = np.full(k_n, np.inf)
         hb = Heartbeat(f"nsr-exact-{self.score_metric}-pass2", interval_s=20.0)
         params = [(b0, b1) for _, _, b0, b1 in out]
         ranges = chunk_ranges(lo, hi, chunk_rows)
@@ -2358,7 +3420,7 @@ class NSREngine:
             for k, toks in enumerate(token_lists):
                 if cnt[k] < 2:
                     continue
-                pred = _eval_prefix_numpy(toks, arrays, n_rows)
+                pred = predict(k, arrays, n_rows)
                 if pred is None:
                     continue
                 mask = y_finite & np.isfinite(pred)
@@ -2370,6 +3432,17 @@ class NSREngine:
                 )
                 if self.score_metric == "mae":
                     metric_sum[k] += float(np.abs(resid).sum())
+                elif self.score_metric in {"minimax", "max_rel"}:
+                    rmax[k] = max(rmax[k], float(resid.max()))
+                    rmin[k] = min(rmin[k], float(resid.min()))
+                    if self.score_metric == "max_rel":
+                        with np.errstate(over="ignore"):
+                            metric_sum[k] = max(
+                                metric_sum[k], float(np.abs(np.expm1(resid)).max())
+                            )
+                elif self.score_metric == "lp":
+                    a = np.abs(resid)
+                    metric_sum[k] += float(np.sum(a ** self.metric_q))
                 else:
                     denom = np.maximum(
                         np.abs(np.asarray(y[mask], dtype=np.float64)), _METRIC_EPS
@@ -2377,10 +3450,65 @@ class NSREngine:
                     metric_sum[k] += float((np.abs(resid) / denom).sum() * 100.0)
             hb.beat(f"chunk {ci + 1}/{len(ranges)}  rows<= {stop:,}", force=(ci == 0))
 
+        def final(k: int) -> float:
+            c = int(cnt[k])
+            if c < 2:
+                return float("nan")
+            if self.score_metric == "minimax":
+                return (rmax[k] - rmin[k]) / 2.0
+            if self.score_metric == "max_rel":
+                return float(metric_sum[k])
+            if self.score_metric == "lp":
+                return float((metric_sum[k] / c) ** (1.0 / self.metric_q))
+            return metric_sum[k] / c
+
         return [
-            (cand, metric_sum[k] / int(cnt[k]) if int(cnt[k]) >= 2 else float("nan"), b0, b1)
+            (cand, final(k), b0, b1)
             for k, (cand, _, b0, b1) in enumerate(out)
         ]
+
+    def _refit_streaming(
+        self,
+        candidates: list[_OOCExpr],
+        store: "MemmapDataset",
+        lo: int,
+        hi: int,
+    ) -> tuple[list[_OOCExpr], list[Any]]:
+        """Refit theta on a gathered subsample before the streaming pass.
+
+        The sums are then streamed at the fixed, refitted theta: constants are
+        pinned long before ``_REFIT_SUBSAMPLE_ROWS`` rows, and the streamed
+        score still covers every row.
+        """
+        from dataclasses import replace
+
+        programs = [self._compile(c.tokens) for c in candidates]
+        if not any(p is not None and p.n_params for p in programs):
+            return candidates, programs
+        n_refit = min(_REFIT_SUBSAMPLE_ROWS, hi - lo)
+        idx = np.sort(
+            np.random.default_rng(self.random_state).integers(lo, hi, size=n_refit)
+        )
+        sub_arrays, sub_y = store.gather(idx)
+        sub_arrays = self._standardize_arrays(sub_arrays, inplace=True)
+        fit_arrays, fit_y = self._fit_rows(sub_arrays, np.asarray(sub_y), n_refit)
+        out = []
+        for cand, prog in zip(candidates, programs):
+            if prog is None or not prog.n_params:
+                out.append(cand)
+                continue
+            m = prog.n_params
+            start = cand.theta if cand.theta is not None else (1.0,) * m
+            if m > self.search_max_free_consts:
+                theta = tuple(start)
+            else:
+                theta = self._fit_theta(
+                    cand.tokens, prog, fit_arrays, fit_y,
+                    starts=[np.asarray(start, dtype=np.float64)],
+                    max_nfev=4 * self._max_nfev(m),
+                )
+            out.append(replace(cand, theta=theta))
+        return out, programs
 
 
     def _maybe_refine(
@@ -2414,28 +3542,113 @@ class NSREngine:
             return front
         try:
             return optimize_front(
-                front, X, y, max_nfev=self.refine_max_nfev, seed=self.random_state
+                front, X, y, max_nfev=self.refine_max_nfev, seed=self.random_state,
+                max_free_consts=self.refine_max_free_consts,
+                metric_q=self.metric_q,
             )
         except Exception as exc:      # never let a refit failure lose the front
             print(f"[nsr] constant refinement skipped: {type(exc).__name__}: {exc}",
                   flush=True)
             return front
 
+    def _wrapper_complexity(self, cand: _OOCExpr, b0: float, b1: float) -> int:
+        complexity = cand.complexity
+        if self.count_affine_wrapper and self.affine_reward:
+            if abs(b1 - 1.0) > 1e-9:
+                complexity += 1
+            if abs(b0) > 1e-9:
+                complexity += 1
+        return complexity
+
+    def _numeric_front(
+        self, exact: list[tuple[_OOCExpr, float, float, float]]
+    ) -> list[tuple[_OOCExpr, float, float, float]]:
+        """Candidates not dominated on (complexity, score), before any sympy work.
+
+        ``sympy.simplify`` is the slow half of front assembly, and expressions
+        with fitted constants make it slower still, while only the
+        non-dominated few can reach the front.  Converting those first and
+        re-filtering whenever one fails to convert gives the front that
+        converting everything would, except where two token sequences print
+        the same equation with scores that differ by float noise; the legacy
+        path keeps that quirk, which is why this runs on the compiled path
+        only.
+        """
+        rows = [r for r in exact if math.isfinite(r[1])]
+        maximize = self.score_metric in {"r2", "adjusted_r2"}
+
+        def key(r: tuple[_OOCExpr, float, float, float]) -> tuple[int, float]:
+            return (
+                self._wrapper_complexity(r[0], r[2], r[3]),
+                -r[1] if maximize else r[1],
+            )
+
+        keyed = [(key(r), r) for r in rows]
+        keep = []
+        for (c, sc), r in keyed:
+            dominated = any(
+                (c2 <= c and s2 <= sc and (c2 < c or s2 < sc))
+                for (c2, s2), _ in keyed
+            )
+            if not dominated:
+                keep.append(r)
+        return keep
+
+    def _convert(self, cand: _OOCExpr, b0: float, b1: float) -> tuple[str, Any] | None:
+        return _to_sympy_affine(
+            list(cand.tokens),
+            b0,
+            b1,
+            self._feat_mean,
+            self._feat_std,
+            feat_mode=self.scale_mode if self.standardize else None,
+            theta=cand.theta,
+            program=self._compile(cand.tokens) if self._compiled else None,
+        )
+
     def _assemble_front(
         self, exact: list[tuple[_OOCExpr, float, float, float]]
     ) -> ParetoFront:
         by_equation: dict[str, ParetoPoint] = {}
-        for cand, score_val, b0, b1 in exact:
+        compiled = self._compiled
+        stats = self.const_fit_stats_
+        converted_by_row: dict[int, tuple[str, Any] | None] = {}
+        if compiled:
+            # Convert only the numerically non-dominated candidates; when one
+            # of them fails to convert, re-filter without it, since it may have
+            # been hiding a candidate that belongs on the front.
+            failed: set[int] = set()
+            while True:
+                rows = self._numeric_front(
+                    [r for r in exact if id(r) not in failed]
+                )
+                new_failure = False
+                for r in rows:
+                    if id(r) in converted_by_row:
+                        continue
+                    conv = self._convert(r[0], r[2], r[3])
+                    converted_by_row[id(r)] = conv
+                    if conv is None:
+                        failed.add(id(r))
+                        new_failure = True
+                if not new_failure:
+                    break
+            exact = rows
+        for row in exact:
+            cand, score_val, b0, b1 = row
             if not math.isfinite(score_val):
                 continue
-            converted = _to_sympy_affine(
-                list(cand.tokens),
-                b0,
-                b1,
-                self._feat_mean,
-                self._feat_std,
-                feat_mode=self.scale_mode if self.standardize else None,
-            )
+            if compiled:
+                converted = converted_by_row[id(row)]
+            else:
+                converted = _to_sympy_affine(
+                    list(cand.tokens),
+                    b0,
+                    b1,
+                    self._feat_mean,
+                    self._feat_std,
+                    feat_mode=self.scale_mode if self.standardize else None,
+                )
             if converted is None:
                 continue
             eq_str, sympy_expr = converted
@@ -2455,6 +3668,12 @@ class NSREngine:
                 mse=score_val,
                 score_metric=self.score_metric,
             )
+            if compiled:
+                point.n_free_consts = len(cand.theta) if cand.theta else 0
+                point.theta = cand.theta
+                point.const_mode = self.const_mode
+                point.n_const_fits = stats.n_fits
+                point.const_fit_seconds = stats.seconds
             # Redundant token sequences ("a", "+ a 0", "* a 1", ...) collapse to the
             # same equation with an identical score, so ties here are common: ~6% of
             # equations in a typical pool arise at several complexities with zero
@@ -2537,16 +3756,22 @@ class NSREngine:
         path = self._cache_path(lambda_idx)
         if path is None:
             return
+        # Version 4 (0.10.0) adds each candidate's fitted ``theta`` and the
+        # settings that change what a token sequence means.
         data = {
-            "version": 3,
+            "version": 4,
             "lambda": lam,
             "score_metric": self.score_metric,
             "affine_reward": self.affine_reward,
+            "const_mode": self.const_mode,
+            "pow_domain": self.pow_domain,
+            "template": self.template,
             "candidates": [
                 {
                     "tokens": list(d.tokens),
                     "complexity": d.complexity,
                     "approx_mse": d.approx_mse,
+                    "theta": None if d.theta is None else list(d.theta),
                 }
                 for d in discovered
             ],
@@ -2563,21 +3788,34 @@ class NSREngine:
             if version == 2:
                 if self.score_metric != "mse" or not self.affine_reward:
                     return None
-            elif version == 3:
+            elif version in (3, 4):
                 if data.get("score_metric") != self.score_metric:
                     return None
                 if bool(data.get("affine_reward")) != self.affine_reward:
+                    return None
+                if version == 3 and self.const_mode != "fixed":
+                    return None
+                if version == 4 and (
+                    data.get("const_mode", "fixed") != self.const_mode
+                    or data.get("pow_domain", "abs") != self.pow_domain
+                    or data.get("template") != self.template
+                ):
                     return None
             else:
                 return None
             result: dict[tuple[str, ...], _OOCExpr] = {}
             for entry in data.get("candidates", []):
                 key = tuple(entry["tokens"])
+                theta = entry.get("theta")
                 result[key] = _OOCExpr(
                     tokens=key,
                     complexity=int(entry["complexity"]),
                     approx_mse=float(entry["approx_mse"]),
+                    theta=None if theta is None else tuple(float(t) for t in theta),
                 )
+                if theta is not None:
+                    # A cached sequence reuses its theta without refitting.
+                    self._theta_cache[key] = result[key].theta
             return result
         except Exception:
             return None

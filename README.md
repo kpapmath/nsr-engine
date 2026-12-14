@@ -223,6 +223,127 @@ opt-in via `unary_ops=[...]` (or `--unary-ops`): `sqrt`, `cbrt`, `exp`,
 `reciprocal`. See the [CLI reference](docs/cli_reference.md#unary-operators)
 for the full list and each operator's numeric behavior.
 
+## Free constants, powers and templates
+
+*New in 0.10.0. Every option below is off by default; with the defaults the
+engine returns exactly the 0.9 front.*
+
+### Free constants
+
+By default an expression's constants come from the menu
+`-1 -0.5 0.5 1 2`, so `3.7 * exp(-0.39 * x)` can only be approximated by a
+longer chain of menu constants. With `const_mode="free"` the menu is replaced
+by one placeholder token `C`. Every `C` in a sampled expression is fitted by
+Levenberg–Marquardt before the expression is scored, so the policy is rewarded
+for a *structure* at its best constants:
+
+```python
+front = NSREngine(const_mode="free", unary_ops=("exp", "log")).fit(X, y)
+print(front.elbow().equation)        # 3.7*exp(-0.39*x)
+```
+
+| `const_mode` | Constant tokens |
+|---|---|
+| `"fixed"` (default) | the menu (`const_tokens`), as before |
+| `"free"` | `C` only, every occurrence fitted |
+| `"both"` | the menu and `C`; the policy learns when an exact simple constant is enough |
+
+How it is kept fast (free mode costs about 2.3× the wall time of fixed mode on
+the benchmark budget, and recovers more formulas; see the [CHANGELOG](CHANGELOG.md#measured)):
+
+* The outer `b0 + b1 * expr` stays closed form (variable projection), so the
+  optimiser only sees the constants *inside* the expression.
+* Each expression is compiled once and gets an analytic Jacobian.
+* In-search fits use at most `const_fit_rows` rows (600) and stop early when
+  a candidate cannot reach the current elite quantile (`const_early_exit`).
+* Fitted constants are cached per token sequence, and per boosting round,
+  since each round has a different target.
+* Constant-only subtrees such as `+ C C` are forbidden in the grammar
+  (`prune_constant_subtrees`), because they add no expressiveness.
+* Expressions with more than `search_max_free_consts` (6) constants are
+  scored at `C = 1` and flagged, not fitted.
+
+Exact scoring refits from the cached values on every training row. The printed
+equation carries the fitted numbers, so it reproduces the reported score. A
+point's `n_free_consts` and `theta` record the constants. `complexity` still
+counts nodes, with `C` counted as one node like any other leaf.
+
+### Powers
+
+| Token | Arity | Meaning |
+|---|---|---|
+| `pow` | binary | `pow(a, b) = |a|^b` (`pow_domain="abs"`), or `a^b` for `a > 0` and NaN elsewhere (`pow_domain="positive"`) |
+| `powC` | unary | `|a|^C`, a free exponent: needs free or both mode |
+| `expC` | unary | `exp(C * a)`, a free rate: needs free or both mode |
+
+`powC` and `expC` are shortcuts: `x**1.7` costs 2 nodes instead of 3 for
+`pow x C`, which makes the right structure easier for the policy to find.
+Add them with `binary_ops=(..., "pow")` and `unary_ops=(..., "powC", "expC")`.
+
+### Templates
+
+Fix the part of the model you already know and search only for the rest.
+Each `C` in the template is a free constant, and each `G1`, `G2`, … is a hole
+the policy fills with an expression:
+
+```python
+engine = NSREngine(
+    const_mode="free",
+    template="C*log(x2 + C) + G1(x1, x3)",   # G1 may only use x1 and x3
+)
+front = engine.fit(X, y)                       # e.g. 1.5*log(x2 + 0.3) + x1*x3
+```
+
+A bare `G1` may use every feature. Template constants and hole constants are
+fitted jointly. Templates run as a single fit, without boosting.
+
+### Multiplicative boosting
+
+`boost_mode="multiplicative"` fits a product `f1 * f2 * …` instead of a sum.
+Each round's target is `y / ŷ`, weighted by `ŷ²` so the ratio residual
+matches the additive one. Each new factor is then polished jointly with the
+others. `boost_mode="log_multiplicative"` boosts additively on `log|y|`.
+`boosting_term_selection="univariate"` picks one-variable terms, which is what
+separable products need.
+
+### Worst-case metrics
+
+`score_metric` also accepts `"minimax"` (max |residual|), `"lp"` (the
+`metric_q`-norm, a smooth stand-in for the max, default q = 8) and
+`"max_rel"` (max relative error). Register your own with
+`nsr_engine.register_metric(name, fn, scale_fn)`: `fn(resid, y) -> float` is a
+loss (lower is better), and `scale_fn(y) -> float` is the loss of the best
+constant model, which normalises the reward.
+
+### Hooks
+
+These are supported replacements for monkeypatching private functions:
+
+* `evaluator=`: an object with `compile(tokens)`. It takes over evaluation
+  everywhere; see `nsr_engine.PrefixEvaluator`.
+* `on_iteration=fn(engine, iteration, stats)`: called after each training
+  iteration, for logging or live plots.
+* `candidate_filter=fn(tokens) -> bool`: reject candidates the grammar cannot
+  rule out, such as "no `log` of `x2`".
+
+`diversity_bonus` rewards structures not seen before in the fit.
+`min_len` keeps boosting rounds 2 and later from returning bare constants.
+
+### CLI
+
+```bash
+nsr-engine --const-mode free --unary-ops square,log,exp,powC,expC \
+    --binary-ops '+,-,*,/,pow'
+nsr-engine --const-mode free --template "C*log(x2 + C) + G1(x1, x3)"
+nsr-engine --boost-mode multiplicative --term-selection univariate
+nsr-engine --score-metric lp --metric-q 8
+```
+
+See the [CLI reference](docs/cli_reference.md#free-constants-powers-and-templates)
+for every flag. `--max-free-consts` was renamed `--refine-max-free-consts`,
+because it limits the post-hoc refinement layer, not the search. The old name
+still works, with a deprecation warning.
+
 ## Out-of-core training
 
 For datasets too large to fit in RAM, build a `MemmapDataset` from Parquet files and use `fit_memmap`:
@@ -255,7 +376,10 @@ front = engine.fit_memmap(store, train_lo=0, train_hi=store.n_rows)
 | `scale_mode` | `"zscore"` | How they are scaled: `"zscore"`, `"scale"`, `"minmax"`, `"geometric"`, or `"log"`. The middle three preserve a strictly positive domain; `"zscore"` centers and so does not. See the [CLI reference](docs/cli_reference.md#scale-mode-values) |
 | `minmax_range` | `(1e-3, 1.0)` | Target interval of `scale_mode="minmax"` |
 | `affine_reward` | True | Score residuals after a least-squares affine fit |
-| `score_metric` | `"mse"` | Accuracy metric: `"mse"`, `"rmse"`, `"mae"`, `"mape"`, `"mbd"`, `"r2"`, or `"adjusted_r2"` |
+| `score_metric` | `"mse"` | Accuracy metric: `"mse"`, `"rmse"`, `"mae"`, `"mape"`, `"mbd"`, `"r2"`, `"adjusted_r2"`, `"minimax"`, `"lp"`, `"max_rel"`, or a registered name |
+| `const_mode` | `"fixed"` | `"fixed"`, `"free"` or `"both"`; see [Free constants](#free-constants-powers-and-templates) |
+| `template` | None | Template with `C` constants and `G1..Gk` holes |
+| `boost_mode` | `"additive"` | `"additive"`, `"multiplicative"` or `"log_multiplicative"` |
 | `cache_dir` | None | Cache lambda runs to disk (JSON) |
 | `save_front` | True | Write the front `fit` returns to `front_dir` as CSV |
 | `front_dir` | `"nsr_pareto_front"` | Where that file goes, created on demand |
@@ -315,6 +439,9 @@ fit `b0 + b1 * expression`.
 | `"mbd"` | Absolute mean bias deviation | Lower is better |
 | `"r2"` | Coefficient of determination | Higher is better |
 | `"adjusted_r2"` | Adjusted R squared using one effective predictor | Higher is better |
+| `"minimax"` | Max absolute residual | Lower is better |
+| `"lp"` | `(mean |r|^q)^(1/q)` with `q = metric_q` (8): a smooth max | Lower is better |
+| `"max_rel"` | Max relative error | Lower is better |
 
 For `r2` and `adjusted_r2`, `front.to_frame()` reports the actual R squared
 value while Pareto dominance maximizes it internally.

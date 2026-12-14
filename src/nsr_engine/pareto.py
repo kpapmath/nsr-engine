@@ -55,6 +55,14 @@ class ParetoPoint:
     complexity: int
     mse: float
     score_metric: str = "mse"
+    # New in 0.10.0, filled in by fits that use free constants: how many the
+    # point has, their fitted values (also written into ``equation``), the
+    # engine's ``const_mode``, and the whole fit's constant-fit count and time.
+    n_free_consts: int = 0
+    theta: tuple[float, ...] | None = None
+    const_mode: str = "fixed"
+    n_const_fits: int = 0
+    const_fit_seconds: float = 0.0
 
     @property
     def score(self) -> float:
@@ -171,6 +179,15 @@ class ParetoFront:
         "fit_r2",
         "equation",
     ]
+    # Appended (new in 0.10.0) only when some point was fitted with free
+    # constants, so a default front saves exactly the columns it always did.
+    CONST_COLUMNS = [
+        "n_free_consts",
+        "theta",
+        "const_mode",
+        "n_const_fits",
+        "const_fit_seconds",
+    ]
 
     def save(
         self,
@@ -225,6 +242,7 @@ class ParetoFront:
         if X is not None and y is not None:
             y_arr = np.asarray(y, dtype=np.float64)
 
+        with_consts = any(p.const_mode != "fixed" for p in self.points)
         rows = []
         for i, p in enumerate(sorted(self.points, key=lambda pt: pt.complexity)):
             fit_rows, fit_rmse, fit_r2 = 0, float("nan"), float("nan")
@@ -241,7 +259,19 @@ class ParetoFront:
                 "fit_r2": fit_r2,
                 "equation": p.equation,
             })
-        return pd.DataFrame(rows, columns=self.SAVE_COLUMNS)
+            if with_consts:
+                rows[-1].update({
+                    "n_free_consts": p.n_free_consts,
+                    "theta": (
+                        "" if p.theta is None
+                        else " ".join(repr(float(t)) for t in p.theta)
+                    ),
+                    "const_mode": p.const_mode,
+                    "n_const_fits": p.n_const_fits,
+                    "const_fit_seconds": p.const_fit_seconds,
+                })
+        columns = self.SAVE_COLUMNS + (self.CONST_COLUMNS if with_consts else [])
+        return pd.DataFrame(rows, columns=columns)
 
     def __len__(self) -> int:
         return len(self.points)

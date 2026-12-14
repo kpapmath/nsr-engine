@@ -217,13 +217,13 @@ def optimize_constants(
 
 
 def _score_from_residual(
-    resid: np.ndarray, y: np.ndarray, metric: str
+    resid: np.ndarray, y: np.ndarray, metric: str, q: float = 8.0
 ) -> float | None:
     """Score ``resid = y - pred`` in the front's own metric."""
-    from nsr_engine.engine import _metric_from_residuals
+    from nsr_engine.engine import _metric_from_residuals, _q_kw
 
     try:
-        value = _metric_from_residuals(resid, metric, y=y, n_params=1)
+        value = _metric_from_residuals(resid, metric, y=y, n_params=1, **_q_kw(metric, q))
     except Exception:
         return None
     return value if np.isfinite(value) else None
@@ -238,12 +238,16 @@ def optimize_front(
     seed: int = 0,
     max_free_consts: int = _MAX_FREE_CONSTS,
     fit_subsample: int = _FIT_SUBSAMPLE,
+    metric_q: float = 8.0,
 ) -> ParetoFront:
     """Apply :func:`optimize_constants` to every point of ``front``.
 
     Each point keeps its complexity and its ``score_metric``; the refit is kept
     only when it improves that point's score, so the returned front is never
-    worse than the input.
+    worse than the input.  That is also why it cannot undo constants the
+    search fitted (``const_mode="free"``): it starts from them, and keeps a
+    change only if it scores better.  ``metric_q`` is the exponent of the
+    ``"lp"`` metric (new in 0.10.0).
     """
     y_arr = np.asarray(
         y.to_numpy() if isinstance(y, pd.Series) else y, dtype=np.float64
@@ -273,7 +277,7 @@ def optimize_front(
             continue
 
         score = _score_from_residual(
-            y_arr[mask] - pred[mask], y_arr[mask], point.score_metric
+            y_arr[mask] - pred[mask], y_arr[mask], point.score_metric, metric_q
         )
         if score is None:
             points.append(point)
@@ -295,6 +299,11 @@ def optimize_front(
                 complexity=point.complexity,
                 mse=score,
                 score_metric=point.score_metric,
+                n_free_consts=point.n_free_consts,
+                theta=point.theta,
+                const_mode=point.const_mode,
+                n_const_fits=point.n_const_fits,
+                const_fit_seconds=point.const_fit_seconds,
             )
         )
     return ParetoFront(points)
