@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.11.0
+
+### Added
+
+- Opt-in neural discovery for strictly positive targets. Use
+  `score_metric="max_abs_relative"` with either the flat GRU or
+  `discovery_mode="hierarchical"` for learned subtree delegation.
+- Relative minimax constant fitting with `constant_fit="relative_slp"`,
+  separate construction and exported node limits, and per-point provenance.
+  This path supports in-memory CPU fits with free constants, standardization
+  disabled, no affine reward and no boosting. Install `nsr-engine[refine]`.
+- A runnable example and a four-arm comparison of policy training,
+  hierarchy and coefficient fitting in `examples/neural_study.py`.
+
+### Fixed
+
+- In-memory and streaming `max_rel` now compute the prediction-to-target
+  ratio for log targets. The previous inverted ratio could change rankings.
+
 ## 0.10.1
 
 ### Fixed

@@ -436,7 +436,7 @@ def test_worst_case_metrics():
     r = np.array([-1.0, 0.5, 3.0])
     assert _metric_from_residuals(r, "minimax") == 2.0
     assert _metric_from_residuals(r, "lp", q=2) == pytest.approx(math.sqrt(np.mean(r * r)))
-    assert _metric_from_residuals(r, "max_rel") == pytest.approx(math.expm1(3.0))
+    assert _metric_from_residuals(r, "max_rel") == pytest.approx(math.expm1(1.0))
     assert _target_metric_scale(np.array([0.0, 4.0]), "minimax") == 2.0
 
 

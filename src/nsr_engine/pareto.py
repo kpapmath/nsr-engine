@@ -63,6 +63,8 @@ class ParetoPoint:
     const_mode: str = "fixed"
     n_const_fits: int = 0
     const_fit_seconds: float = 0.0
+    worst_row: int | None = None
+    provenance: dict[str, Any] | None = None
 
     @property
     def score(self) -> float:
@@ -243,6 +245,7 @@ class ParetoFront:
             y_arr = np.asarray(y, dtype=np.float64)
 
         with_consts = any(p.const_mode != "fixed" for p in self.points)
+        with_provenance = any(p.provenance is not None for p in self.points)
         rows = []
         for i, p in enumerate(sorted(self.points, key=lambda pt: pt.complexity)):
             fit_rows, fit_rmse, fit_r2 = 0, float("nan"), float("nan")
@@ -259,6 +262,10 @@ class ParetoFront:
                 "fit_r2": fit_r2,
                 "equation": p.equation,
             })
+            if with_provenance:
+                import json
+
+                rows[-1].update(worst_row=p.worst_row, provenance=json.dumps(p.provenance))
             if with_consts:
                 rows[-1].update({
                     "n_free_consts": p.n_free_consts,
@@ -271,6 +278,8 @@ class ParetoFront:
                     "const_fit_seconds": p.const_fit_seconds,
                 })
         columns = self.SAVE_COLUMNS + (self.CONST_COLUMNS if with_consts else [])
+        if with_provenance:
+            columns += ["worst_row", "provenance"]
         return pd.DataFrame(rows, columns=columns)
 
     def __len__(self) -> int:

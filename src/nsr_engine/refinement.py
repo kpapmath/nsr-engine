@@ -254,6 +254,11 @@ def optimize_front(
     )
     points: list[ParetoPoint] = []
     for point in front.points:
+        if point.score_metric == "max_abs_relative":
+            # The discovery path already refits with its selected solver and
+            # rechecks serialization and the node cap. Never run MSE here.
+            points.append(point)
+            continue
         refined = optimize_constants(
             point.sympy_expr,
             X,

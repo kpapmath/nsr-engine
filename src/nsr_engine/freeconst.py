@@ -340,6 +340,8 @@ class Program:
         theta: Sequence[float] | None,
         leaf: Callable[[str], Any],
         sp: Any,
+        *,
+        exact: bool = False,
     ) -> Any:
         """Sympy expression with the fitted values written in place of each ``C``.
 
@@ -349,6 +351,9 @@ class Program:
         from nsr_engine.engine import _sympy_unary_map
 
         umap = _sympy_unary_map(sp)
+        if exact:
+            # Numeric division rejects poles, without shifting valid denominators.
+            umap["reciprocal"] = lambda a: 1 / a
         th = [1.0] * self.n_params if theta is None else [float(t) for t in theta]
 
         def pw(a: Any, b: Any) -> Any:
@@ -361,12 +366,12 @@ class Program:
             if k == "const":
                 return sp.Float(node.value)
             if k == "param":
-                return sp.Float(th[node.slot])
+                return sp.Float(th[node.slot], 17) if exact else sp.Float(th[node.slot])
             if k == "un":
                 return umap[node.op](rec(node.children[0]))
             if k == "punary":
                 a = rec(node.children[0])
-                c = sp.Float(th[node.slot])
+                c = sp.Float(th[node.slot], 17) if exact else sp.Float(th[node.slot])
                 return pw(a, c) if node.op == "powC" else sp.exp(c * a)
             l, r = rec(node.children[0]), rec(node.children[1])
             if node.op == "+":
@@ -376,7 +381,7 @@ class Program:
             if node.op == "*":
                 return l * r
             if node.op == "/":
-                return l / (r + sp.Float(1e-9))
+                return l / r if exact else l / (r + sp.Float(1e-9))
             return pw(l, r)
 
         return rec(self.root)
@@ -605,6 +610,11 @@ def fit_theta(
     weights: np.ndarray | None = None,
     n_solve: int | None = None,
     tol: float = 1e-8,
+    objective: str = "mse",
+    constant_fit: str | None = None,
+    active_rows: int | None = None,
+    seed: int = 0,
+    stats: FitStats | None = None,
 ) -> tuple[np.ndarray, float, bool]:
     """Fit ``theta`` by Levenberg-Marquardt on the variable-projected residual.
 
@@ -627,8 +637,23 @@ def fit_theta(
     gets a cheap ``early_exit_nfev`` phase and continues only if it is already
     beating the best result so far.
 
-    Returns ``(theta, mse_on_these_rows, early_exited)``.
+    Returns ``(theta, loss_on_these_rows, early_exited)``. The default loss
+    is MSE. With objective="max_abs_relative" and affine=False, screening,
+    start selection and early exit all use the raw all-row relative loss.
+    Custom optimizers then receive signed relative residuals and Jacobians.
     """
+    if objective == "max_abs_relative":
+        from nsr_engine.relative import fit_relative
+
+        if affine or weights is not None or early_exit_mse is not None:
+            raise ValueError("relative fits require affine=False, no weights or MSE threshold")
+        return fit_relative(
+            program, arrays, y, starts=starts, max_nfev=max_nfev,
+            method=constant_fit or ("custom" if optimizer is not None else "relative_slp"),
+            optimizer=optimizer, n_solve=n_solve, active_rows=active_rows, seed=seed, stats=stats,
+        )
+    if objective != "mse" or constant_fit is not None:
+        raise ValueError("unsupported constant fitting objective or solver")
     from scipy.optimize import least_squares
 
     n = int(y.size)

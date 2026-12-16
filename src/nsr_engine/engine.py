@@ -238,7 +238,7 @@ _SCORE_METRICS: tuple[str, ...] = (
 # extends the engine by patching that tuple and ``_metric_from_residuals``
 # (the only way before ``register_metric``) checks it for these names, and
 # must keep working.
-_EXTRA_SCORE_METRICS: tuple[str, ...] = ("minimax", "lp", "max_rel")
+_EXTRA_SCORE_METRICS: tuple[str, ...] = ("minimax", "lp", "max_rel", "max_abs_relative")
 # Metrics a single row can dominate.  On a small random step subsample they
 # change every iteration and are too noisy to drive the policy.
 _WORST_CASE_METRICS: frozenset[str] = frozenset({"minimax", "lp", "max_rel"})
@@ -486,12 +486,21 @@ def _metric_from_residuals(
             return 0.0
         # Factor out the max so |r|**q cannot overflow for large q.
         return float(top * np.mean((a / top) ** q) ** (1.0 / q))
+    if metric == "max_abs_relative":
+        from nsr_engine.relative import positive_targets
+
+        if y is None:
+            raise ValueError("max_abs_relative requires raw targets")
+        targets = positive_targets(y)
+        if targets.shape != resid.shape:
+            raise ValueError("residual must have one value per target")
+        return float(np.max(np.abs(resid / targets)))
     if metric == "max_rel":
         # Max relative error of exp(pred) against exp(y), for a log-target fit.
         if resid.size == 0:
             return float("nan")
         with np.errstate(over="ignore"):
-            return float(np.max(np.abs(np.expm1(resid))))
+            return float(np.max(np.abs(np.expm1(-resid))))
     if metric in _CUSTOM_METRICS:
         if y is None:
             raise ValueError(f"{metric} requires target values")
@@ -1645,6 +1654,18 @@ class NSREngine:
         Reward bonus for a token structure not yet seen in the lambda run.
     min_len:
         Minimum sequence length in boosting rounds 2 and later.
+    discovery_mode, constant_fit:
+        With score_metric="max_abs_relative", use "hierarchical" for learned
+        delegation or "flat" for a single GRU. Requires const_mode="free" and
+        standardize=affine_reward=boosting=False. The default relative solver
+        is "relative_slp". "least_squares" is an experimental control.
+        In this CPU-only path n_iters counts total batches, cycling lambda_grid.
+    max_nodes, max_depth:
+        Relative discovery caps for serialized nodes and construction depth
+        (root depth 1). Both default to max_len.
+    unique_budget, max_attempts, train_policy, reward_epsilon:
+        Optional limits on distinct prefixes and total samples, update switch
+        and log reward offset for relative discovery. See docs/neural_discovery.md.
     """
 
     def __init__(
@@ -1718,6 +1739,14 @@ class NSREngine:
         candidate_filter: Callable[[tuple[str, ...]], bool] | None = None,
         diversity_bonus: float = 0.0,
         min_len: int | None = None,
+        discovery_mode: str = "flat",
+        constant_fit: str | None = None,
+        max_nodes: int | None = None,
+        max_depth: int | None = None,
+        unique_budget: int | None = None,
+        max_attempts: int | None = None,
+        train_policy: bool = True,
+        reward_epsilon: float = 1e-12,
     ) -> None:
         if not _TORCH_AVAILABLE:
             raise ImportError(
@@ -1932,6 +1961,22 @@ class NSREngine:
         self.boost_terms_: list[tuple[Any, int]] = []
         self._feat_mean: dict[str, float] | None = None
         self._feat_std: dict[str, float] | None = None
+        self.discovery_mode = discovery_mode
+        self.constant_fit = constant_fit
+        self.max_nodes = max_nodes
+        self.max_depth = max_depth
+        self.unique_budget = unique_budget
+        self.max_attempts = max_attempts
+        self.train_policy = train_policy
+        self.reward_epsilon = reward_epsilon
+        if score_metric == "max_abs_relative":
+            from nsr_engine.discovery import configure
+
+            configure(self)
+        elif (discovery_mode != "flat" or constant_fit is not None or not train_policy
+              or any(v is not None for v in (max_nodes, max_depth, unique_budget, max_attempts))
+              or reward_epsilon != 1e-12):
+            raise ValueError("neural discovery options require score_metric='max_abs_relative'")
 
     def _resolve_device(self) -> torch.device:
         if self.device_str == "auto":
@@ -2365,6 +2410,12 @@ class NSREngine:
         also routed there: one round would return the round's elbow alone,
         which is a strictly smaller front than the same search un-boosted.
         """
+        if self.score_metric == "max_abs_relative":
+            from nsr_engine.discovery import discover
+
+            if sample_weight is not None:
+                raise ValueError("max_abs_relative does not support sample_weight")
+            return discover(self, X, y)
         weights = None
         if sample_weight is not None:
             weights = np.asarray(sample_weight, dtype=np.float64).ravel()
@@ -2779,6 +2830,8 @@ class NSREngine:
         under the same name.  The ``score`` column still comes from exact
         scoring over every row.
         """
+        if self.score_metric == "max_abs_relative":
+            raise NotImplementedError("max_abs_relative requires in-memory fit()")
         from nsr_engine.memmap_store import chunk_ranges
 
         if train_hi - train_lo < 2:
@@ -3438,7 +3491,7 @@ class NSREngine:
                     if self.score_metric == "max_rel":
                         with np.errstate(over="ignore"):
                             metric_sum[k] = max(
-                                metric_sum[k], float(np.abs(np.expm1(resid)).max())
+                                metric_sum[k], float(np.abs(np.expm1(-resid)).max())
                             )
                 elif self.score_metric == "lp":
                     a = np.abs(resid)

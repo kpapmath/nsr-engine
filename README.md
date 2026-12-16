@@ -306,11 +306,20 @@ others. `boost_mode="log_multiplicative"` boosts additively on `log|y|`.
 `boosting_term_selection="univariate"` picks one-variable terms, which is what
 separable products need.
 
+### Neural discovery on positive targets
+
+Use [neural discovery](docs/neural_discovery.md) to compare a flat GRU with
+a learned controller and subtree decoder. Both support minimax coefficient
+fitting on raw targets and a hard limit on exported SymPy nodes. See the
+[runnable example](examples/neural_discovery.py) and the
+[four-arm CPU experiment](examples/neural_study.py).
+
 ### Worst-case metrics
 
 `score_metric` also accepts `"minimax"` (max |residual|), `"lp"` (the
 `metric_q`-norm, a smooth stand-in for the max, default q = 8) and
-`"max_rel"` (max relative error). Register your own with
+`"max_rel"` (relative error for log targets). For raw positive targets use
+`"max_abs_relative"` with the neural discovery settings above. Register your own with
 `nsr_engine.register_metric(name, fn, scale_fn)`: `fn(resid, y) -> float` is a
 loss (lower is better), and `scale_fn(y) -> float` is the loss of the best
 constant model, which normalises the reward.
@@ -376,7 +385,7 @@ front = engine.fit_memmap(store, train_lo=0, train_hi=store.n_rows)
 | `scale_mode` | `"zscore"` | How they are scaled: `"zscore"`, `"scale"`, `"minmax"`, `"geometric"`, or `"log"`. The middle three preserve a strictly positive domain; `"zscore"` centers and so does not. See the [CLI reference](docs/cli_reference.md#scale-mode-values) |
 | `minmax_range` | `(1e-3, 1.0)` | Target interval of `scale_mode="minmax"` |
 | `affine_reward` | True | Score residuals after a least-squares affine fit |
-| `score_metric` | `"mse"` | Accuracy metric: `"mse"`, `"rmse"`, `"mae"`, `"mape"`, `"mbd"`, `"r2"`, `"adjusted_r2"`, `"minimax"`, `"lp"`, `"max_rel"`, or a registered name |
+| `score_metric` | `"mse"` | Accuracy metric: `"mse"`, `"rmse"`, `"mae"`, `"mape"`, `"mbd"`, `"r2"`, `"adjusted_r2"`, `"minimax"`, `"lp"`, `"max_rel"`, `"max_abs_relative"`, or a registered name |
 | `const_mode` | `"fixed"` | `"fixed"`, `"free"` or `"both"`; see [Free constants](#free-constants-powers-and-templates) |
 | `template` | None | Template with `C` constants and `G1..Gk` holes |
 | `boost_mode` | `"additive"` | `"additive"`, `"multiplicative"` or `"log_multiplicative"` |
@@ -441,7 +450,8 @@ fit `b0 + b1 * expression`.
 | `"adjusted_r2"` | Adjusted R squared using one effective predictor | Higher is better |
 | `"minimax"` | Max absolute residual | Lower is better |
 | `"lp"` | `(mean |r|^q)^(1/q)` with `q = metric_q` (8): a smooth max | Lower is better |
-| `"max_rel"` | Max relative error | Lower is better |
+| `"max_rel"` | Max relative error on exponentiated log targets | Lower is better |
+| `"max_abs_relative"` | Max absolute relative error on positive raw targets, as a fraction | Lower is better |
 
 For `r2` and `adjusted_r2`, `front.to_frame()` reports the actual R squared
 value while Pareto dominance maximizes it internally.
