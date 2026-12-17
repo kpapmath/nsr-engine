@@ -3,12 +3,40 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import pandas as pd
 
 
-_MAXIMIZE_METRICS = {"r2", "adjusted_r2"}
+_MAXIMIZE_METRICS = frozenset({"r2", "adjusted_r2"})
+
+
+_T = TypeVar("_T")
+
+
+def _nondominated(items: list[_T], key: Callable[[_T], tuple[int, float]]) -> list[_T]:
+    """Minimize complexity and loss, keeping ties in input order.
+
+    Only the best loss at each complexity can survive. It must strictly
+    improve on every simpler model. NaN scores are incomparable, just as
+    with pairwise comparisons. Cost is O(n + k log k) for k distinct sizes.
+    """
+    keys = [key(item) for item in items]
+    minima: dict[int, float] = {}
+    for size, loss in keys:
+        if not math.isnan(loss) and (size not in minima or loss < minima[size]):
+            minima[size] = loss
+
+    best = None
+    for size in sorted(minima):
+        if best is None or minima[size] < best:
+            best = minima[size]
+        else:
+            del minima[size]
+    return [
+        item for item, (size, loss) in zip(items, keys)
+        if math.isnan(loss) or loss == minima.get(size)
+    ]
 
 
 def _fit_metrics(expr: Any, X: pd.DataFrame, y: Any) -> tuple[int, float, float]:
@@ -36,9 +64,10 @@ def _fit_metrics(expr: Any, X: pd.DataFrame, y: Any) -> tuple[int, float, float]
     if n < 2:
         return n, nan, nan
 
-    resid = y[mask] - pred[mask]
+    target = y[mask]
+    resid = target - pred[mask]
     rmse = float(math.sqrt(float(np.mean(resid * resid))))
-    centered = y[mask] - float(np.mean(y[mask]))
+    centered = target - float(np.mean(target))
     ss_tot = float(np.dot(centered, centered))
     ss_res = float(np.dot(resid, resid))
     if ss_tot == 0.0:
@@ -110,21 +139,7 @@ class ParetoFront:
         Point A dominates B when A.complexity <= B.complexity AND A.score <= B.score
         with strict inequality in at least one dimension.
         """
-        keep: list[ParetoPoint] = []
-        for pt in self.points:
-            dominated = False
-            for other in self.points:
-                if other is pt:
-                    continue
-                if (
-                    other.complexity <= pt.complexity
-                    and other.score <= pt.score
-                    and (other.complexity < pt.complexity or other.score < pt.score)
-                ):
-                    dominated = True
-                    break
-            if not dominated:
-                keep.append(pt)
+        keep = _nondominated(self.points, key=lambda p: (p.complexity, p.score))
         return ParetoFront(keep, empty_reason=self.empty_reason)
 
     def elbow(self) -> ParetoPoint:

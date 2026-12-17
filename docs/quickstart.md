@@ -195,7 +195,7 @@ The CLI exposes data, split, engine, and accuracy-layer options.
 | `--boosting-min-gain` | `0.02` | Minimum relative training-MSE improvement for a round to be kept. |
 | `--term-selection` | `"elbow"` | `elbow` or `min_mse`. Which point of each round's front becomes that round's term. |
 | `--constant-opt` / `--no-constant-opt` | `False` | Accuracy layer 2. Refit float constants by least squares. |
-| `--refine-max-free-consts` | `12` | Skip constant optimization for expressions with more free constants than this. (`--max-free-consts` before 0.10.0, still accepted.) |
+| `--refine-max-free-consts` | `12` | Skip constant optimization for expressions with more free constants than this. |
 | `--max-nfev` | `200` | Maximum residual evaluations per least-squares solve. |
 | `--joint-refit` / `--no-joint-refit` | `False` | Accuracy layer 3. Jointly re-weight and prune the boosted terms. Incompatible with `--no-boosting`. |
 | `--joint-refit-estimator` | `"lasso_cv"` | `lasso_cv` or `ols`. Estimator for the joint refit. |

@@ -90,8 +90,8 @@ def validate_split_fractions(
 def _split_indices(
     X: pd.DataFrame,
     y: pd.Series,
-    train_idx: np.ndarray,
-    eval_idx: np.ndarray,
+    train_idx: np.ndarray | slice,
+    eval_idx: np.ndarray | slice,
     *,
     name: str,
 ) -> ValidationFold:
@@ -104,13 +104,10 @@ def _split_indices(
     )
 
 
-def _validate_n_splits(n_splits: int, n_rows: int) -> None:
-    if n_splits < 2:
-        raise ValueError("n_splits must be at least 2.")
-    if n_splits > n_rows:
-        raise ValueError(
-            f"n_splits must be <= number of rows ({n_rows}), got {n_splits}."
-        )
+def _aligned_size(X: pd.DataFrame, y: pd.Series) -> int:
+    if len(y) != len(X):
+        raise ValueError("X and y must contain the same number of rows.")
+    return len(X)
 
 
 def k_fold_splits(
@@ -126,25 +123,46 @@ def k_fold_splits(
     Rows are assigned to folds in order by default. Set ``shuffle=True`` to
     randomize fold assignment with ``seed``.
     """
-    _validate_n_splits(n_splits, len(X))
+    n = _aligned_size(X, y)
+    if n_splits < 2:
+        raise ValueError("n_splits must be at least 2.")
+    if n_splits > n:
+        raise ValueError(f"n_splits must be <= number of rows ({n}), got {n_splits}.")
 
-    if shuffle:
-        rng = np.random.default_rng(seed)
-        idx = rng.permutation(len(X))
-    else:
-        idx = np.arange(len(X))
+    idx = np.random.default_rng(seed).permutation(n) if shuffle else np.arange(n)
+    # Training rows stay in source order even when the evaluation fold is shuffled.
+    train_mask = np.ones(n, dtype=bool)
+    for fold_number, eval_idx in enumerate(np.array_split(idx, n_splits), start=1):
+        train_mask[eval_idx] = False
+        yield _split_indices(X, y, train_mask, eval_idx, name=f"k_fold_{fold_number}")
+        train_mask[eval_idx] = True
 
-    folds = np.array_split(idx, n_splits)
-    all_idx = np.arange(len(X))
-    for fold_number, eval_idx in enumerate(folds, start=1):
-        train_idx = np.setdiff1d(all_idx, eval_idx, assume_unique=False)
+
+def _time_series_splits(
+    X: pd.DataFrame,
+    y: pd.Series,
+    n_splits: int,
+    name_prefix: str,
+    *,
+    expanding: bool,
+) -> Iterator[ValidationFold]:
+    n = _aligned_size(X, y)
+    if n_splits < 1:
+        raise ValueError("n_splits must be at least 1.")
+    if n_splits >= n:
+        raise ValueError(f"n_splits must be < number of rows ({n}), got {n_splits}.")
+
+    # Match array_split's larger leading blocks without allocating row indices.
+    width, remainder = divmod(n, n_splits + 1)
+    start = 0
+    boundary = width + (remainder > 0)
+    for number in range(1, n_splits + 1):
+        end = boundary + width + (number < remainder)
         yield _split_indices(
-            X,
-            y,
-            train_idx,
-            eval_idx,
-            name=f"k_fold_{fold_number}",
+            X, y, slice(0 if expanding else start, boundary), slice(boundary, end),
+            name=f"{name_prefix}_{number}",
         )
+        start, boundary = boundary, end
 
 
 def expanding_window_splits(
@@ -155,27 +173,7 @@ def expanding_window_splits(
     name_prefix: str = "expanding_window",
 ) -> Iterator[ValidationFold]:
     """Yield expanding-window validation splits."""
-    if n_splits < 1:
-        raise ValueError("n_splits must be at least 1.")
-    if n_splits >= len(X):
-        raise ValueError(
-            f"n_splits must be < number of rows ({len(X)}), got {n_splits}."
-        )
-
-    idx = np.arange(len(X))
-    blocks = np.array_split(idx, n_splits + 1)
-    for fold_number in range(1, len(blocks)):
-        train_idx = np.concatenate(blocks[:fold_number])
-        eval_idx = blocks[fold_number]
-        if len(train_idx) == 0 or len(eval_idx) == 0:
-            continue
-        yield _split_indices(
-            X,
-            y,
-            train_idx,
-            eval_idx,
-            name=f"{name_prefix}_{fold_number}",
-        )
+    yield from _time_series_splits(X, y, n_splits, name_prefix, expanding=True)
 
 
 def walk_forward_splits(
@@ -200,27 +198,7 @@ def blocked_time_series_splits(
     n_splits: int,
 ) -> Iterator[ValidationFold]:
     """Yield blocked time-series splits with adjacent train/eval blocks."""
-    if n_splits < 1:
-        raise ValueError("n_splits must be at least 1.")
-    if n_splits >= len(X):
-        raise ValueError(
-            f"n_splits must be < number of rows ({len(X)}), got {n_splits}."
-        )
-
-    idx = np.arange(len(X))
-    blocks = np.array_split(idx, n_splits + 1)
-    for fold_number in range(n_splits):
-        train_idx = blocks[fold_number]
-        eval_idx = blocks[fold_number + 1]
-        if len(train_idx) == 0 or len(eval_idx) == 0:
-            continue
-        yield _split_indices(
-            X,
-            y,
-            train_idx,
-            eval_idx,
-            name=f"blocked_time_series_{fold_number + 1}",
-        )
+    yield from _time_series_splits(X, y, n_splits, "blocked_time_series", expanding=False)
 
 
 def train_test_validation_split(
@@ -242,42 +220,25 @@ def train_test_validation_split(
 ]:
     validate_split_fractions(train_frac, test_frac, validation_frac)
 
-    if shuffle:
-        rng = np.random.default_rng(seed)
-        idx = rng.permutation(len(X))
-    else:
-        idx = np.arange(len(X))
-    train_end = int(train_frac * len(X))
+    n = _aligned_size(X, y)
+    train_end = int(train_frac * n)
+    test_start = train_end + int((validation_frac or 0) * n)
+    order = np.random.default_rng(seed).permutation(n) if shuffle else None
 
-    if validation_frac is None:
-        validation_idx = None
-        test_start = train_end
-    else:
-        validation_end = train_end + int(validation_frac * len(X))
-        validation_idx = idx[train_end:validation_end]
-        test_start = validation_end
+    def rows(start: int, stop: int) -> slice | np.ndarray:
+        return slice(start, stop) if order is None else order[start:stop]
 
-    train_idx = idx[:train_end]
-    test_idx = idx[test_start:]
-
-    X_validation = (
-        None
-        if validation_idx is None
-        else X.iloc[validation_idx].reset_index(drop=True)
-    )
-    y_validation = (
-        None
-        if validation_idx is None
-        else y.iloc[validation_idx].reset_index(drop=True)
-    )
+    train_idx = rows(0, train_end)
+    validation_idx = rows(train_end, test_start)
+    test_idx = rows(test_start, n)
 
     return (
         X.iloc[train_idx].reset_index(drop=True),
         X.iloc[test_idx].reset_index(drop=True),
-        X_validation,
+        None if validation_frac is None else X.iloc[validation_idx].reset_index(drop=True),
         y.iloc[train_idx].reset_index(drop=True),
         y.iloc[test_idx].reset_index(drop=True),
-        y_validation,
+        None if validation_frac is None else y.iloc[validation_idx].reset_index(drop=True),
     )
 
 
@@ -300,12 +261,13 @@ def evaluate_with_sympy(equation: object, X: pd.DataFrame, y: pd.Series) -> floa
     if pred.ndim == 0:
         pred = np.full(len(X), float(pred), dtype=np.float64)
 
-    mask = np.isfinite(pred) & np.isfinite(y.to_numpy(dtype=np.float64))
-    if int(mask.sum()) == 0:
+    target = y.to_numpy(dtype=np.float64)
+    mask = np.isfinite(pred) & np.isfinite(target)
+    if not mask.any():
         print("Selected formula produced no finite held-out predictions.")
         return None
 
-    return rmse(y.to_numpy(dtype=np.float64)[mask], pred[mask])
+    return rmse(target[mask], pred[mask])
 
 
 def select_on_validation(
@@ -333,9 +295,10 @@ def select_on_validation(
     if baseline_rmse is None:
         baseline_rmse = rmse(y_arr, np.full_like(y_arr, float(np.mean(y_arr))))
 
+    targets = pd.Series(y_arr)
     survivors = []
     for point in getattr(front, "points", []):
-        val_rmse = evaluate_with_sympy(point.sympy_expr, X_val, pd.Series(y_arr))
+        val_rmse = evaluate_with_sympy(point.sympy_expr, X_val, targets)
         if val_rmse is None:
             continue
         if val_rmse < baseline_rmse:

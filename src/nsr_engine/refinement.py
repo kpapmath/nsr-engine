@@ -17,13 +17,14 @@ training fit than what they were given.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 
 from nsr_engine._expr import eval_sympy_on, require_sympy
-from nsr_engine.pareto import ParetoFront, ParetoPoint
+from nsr_engine.pareto import ParetoFront, ParetoPoint, _MAXIMIZE_METRICS
 
 __all__ = ["optimize_constants", "optimize_front", "joint_refit_prune"]
 
@@ -37,8 +38,6 @@ _FIT_SUBSAMPLE = 8000
 # top of a target that happens to be near 1e6, making an overflowing row score
 # as a perfect fit rather than a rejected one.
 _NONFINITE_SENTINEL = 1e6
-
-_MAXIMIZE_METRICS = {"r2", "adjusted_r2"}
 
 
 def _require_scipy() -> Any:
@@ -281,9 +280,8 @@ def optimize_front(
             points.append(point)
             continue
 
-        score = _score_from_residual(
-            y_arr[mask] - pred[mask], y_arr[mask], point.score_metric, metric_q
-        )
+        target = y_arr[mask]
+        score = _score_from_residual(target - pred[mask], target, point.score_metric, metric_q)
         if score is None:
             points.append(point)
             continue
@@ -297,21 +295,8 @@ def optimize_front(
             points.append(point)
             continue
 
-        points.append(
-            ParetoPoint(
-                equation=str(refined),
-                sympy_expr=refined,
-                complexity=point.complexity,
-                mse=score,
-                score_metric=point.score_metric,
-                n_free_consts=point.n_free_consts,
-                theta=point.theta,
-                const_mode=point.const_mode,
-                n_const_fits=point.n_const_fits,
-                const_fit_seconds=point.const_fit_seconds,
-            )
-        )
-    return ParetoFront(points)
+        points.append(replace(point, equation=str(refined), sympy_expr=refined, mse=score))
+    return ParetoFront(points, empty_reason=front.empty_reason)
 
 
 # ---------------------------------------------------------------------------

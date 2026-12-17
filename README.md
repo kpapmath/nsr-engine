@@ -314,6 +314,13 @@ fitting on raw targets and a hard limit on exported SymPy nodes. See the
 [runnable example](examples/neural_discovery.py) and the
 [four-arm CPU experiment](examples/neural_study.py).
 
+Opt-in options added in 0.12.0 ([docs](docs/neural_upgrade.md)) add a candidate
+recorder and a fitting-versus-structure diagnostic, progressive coefficient
+fitting, domain reasoning, exploration control, a dataset encoder and learned
+numerical decomposition, each switched on through `neural_config`. See
+[examples/neural_upgrade.py](examples/neural_upgrade.py) and the
+[seven-arm benchmark](examples/neural_arms.py).
+
 ### Worst-case metrics
 
 `score_metric` also accepts `"minimax"` (max |residual|), `"lp"` (the
@@ -332,8 +339,8 @@ These are supported replacements for monkeypatching private functions:
   everywhere; see `nsr_engine.PrefixEvaluator`.
 * `on_iteration=fn(engine, iteration, stats)`: called after each training
   iteration, for logging or live plots.
-* `candidate_filter=fn(tokens) -> bool`: reject candidates the grammar cannot
-  rule out, such as "no `log` of `x2`".
+* `candidate_filter=fn(tokens) -> bool` runs once per distinct expression in
+  each batch. Return `False` to enforce rules such as "no `log` of `x2`".
 
 `diversity_bonus` rewards structures not seen before in the fit.
 `min_len` keeps boosting rounds 2 and later from returning bare constants.
@@ -349,9 +356,8 @@ nsr-engine --score-metric lp --metric-q 8
 ```
 
 See the [CLI reference](docs/cli_reference.md#free-constants-powers-and-templates)
-for every flag. `--max-free-consts` was renamed `--refine-max-free-consts`,
-because it limits the post-hoc refinement layer, not the search. The old name
-still works, with a deprecation warning.
+for every flag. Use `--search-max-free-consts` during search and
+`--refine-max-free-consts` for post-hoc refinement.
 
 ## Out-of-core training
 

@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.12.0
+
+### Added
+
+- `NSREngine(neural_config=...)` with a typed `NeuralDiscoveryConfig`
+  (`nsr_engine.neural_config`). Every section is off by default, and
+  `neural_config=None` keeps the 0.11.0 search. See
+  [docs/neural_upgrade.md](docs/neural_upgrade.md).
+- Candidate recorder (JSON lines, bounded, no raw rows by default) with
+  data and config fingerprints and deterministic replay, for the baseline
+  and the new search.
+- `examples/neural_diagnostic.py`: paired refits of newly sampled
+  structures on identical rows to separate structure quality from fitting
+  quality.
+- Progressive coefficient fitting: resumable minimax SLP states with
+  separate iteration, residual, Jacobian and LP counts; data-scaled and
+  least-squares proposals ranked by actual maximum relative error;
+  promotion of low-error, size-diverse and random candidates before
+  pruning; caps on solver work and wall time.
+- Interval and sign reasoning (`nsr_engine.domain`) for generation masks
+  and pre-fit rejection of provably invalid trees, data-scaled starts,
+  constant-column masking and optional power-of-two normalization inlined
+  into the exported expression.
+- Collapse diagnostics, adaptive entropy with hysteresis, a capped
+  novelty bonus, a diverse elite replay buffer trained by a separate
+  imitation loss, policy restarts and a depth curriculum.
+- A Deep Sets dataset encoder conditioning controller and decoder, and an
+  optional synthetic pretraining runner (`python -m nsr_engine.pretrain`).
+- Learned numerical decomposition for the hierarchical controller.
+- `examples/neural_arms.py`: a seven-arm benchmark with matched-attempt and
+  matched-compute modes, a held-out input stress split and a CSV runner.
+
+### Changed
+
+- Removed the deprecated `--max-free-consts` alias. Use
+  `--refine-max-free-consts` for refinement and `--search-max-free-consts`
+  for search.
+- The candidate filter runs once per distinct expression per batch.
+  Repeated draws still contribute their full weight to training.
+- Pareto filtering now scans the best scores by complexity and retains
+  tied points in input order.
+- Validation uses slices for contiguous windows and a reusable training
+  mask for K-fold splits. Splits reject mismatched feature and target lengths.
+- `fit_relative` also counts `residual_evaluations` and
+  `jacobian_evaluations` in `FitStats.extra`. Fits are unchanged.
+
+### Fixed
+
+- Search discards non-finite scores before adding expressions to the
+  candidate pool or priority queue. This can change the front when
+  extreme predictions overflow an affine fit.
+- Weighted constant screening skips starts with no positive weight
+  on the rows where the expression is defined.
+- Fixed-constant in-memory scoring and CLI refinement now honor
+  `metric_q` for the `lp` metric. Scores and rankings may change when
+  the exponent differs from 8.
+- The CLI now runs layer 2 only with `--constant-opt`. Previously, the
+  engine also refined each front internally, even with `--no-constant-opt`.
+  This can change CLI results. The Python API defaults are unchanged.
+- Exporting a candidate with relative-error scoring could hang without
+  limit. Fitted constants such as `exp(c)` with a huge `c` fold into one
+  SymPy literal (for example `9.8e+862533707692`), and parsing that
+  literal runs in C code the 2-second export budget cannot interrupt.
+  Literals outside float64 range are now rejected as
+  `serialization_range` before parsing. This affected the 0.11.0 search
+  as well as the new one.
+- The minimax constant fit could also hang without limit: SciPy's HiGHS
+  solver had no time limit and looped on one badly scaled LP, in the
+  0.11.0 search (one LP with columns scaled up to 1e12 ran 36,000+
+  simplex iterations). Each LP is now capped at 10,000 iterations, a
+  deterministic limit; normal LPs here take at most 34. A capped LP counts
+  as a solver failure. A 60-second wall-clock limit remains as a backstop.
+
 ## 0.11.0
 
 ### Added

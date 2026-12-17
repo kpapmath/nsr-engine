@@ -1,5 +1,9 @@
 # Neural discovery for positive targets
 
+Further opt-in options (recorder, progressive fitting, domain reasoning,
+exploration control, dataset context, numerical decomposition) are
+described in [neural_upgrade.md](neural_upgrade.md).
+
 This opt-in CPU path asks whether a learned policy can find a short expression
 when a numerical solver fits its constants. Install the existing extras with
 `python -m pip install -e ".[refine]"`. Run `python examples/neural_discovery.py`

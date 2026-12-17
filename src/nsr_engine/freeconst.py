@@ -28,7 +28,6 @@ This module is self-contained numerics:
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
@@ -66,10 +65,6 @@ def _np_unary() -> dict[str, Callable[[np.ndarray], np.ndarray]]:
 
 # Derivative f'(a) of every registered unary op, matching the domain guards of
 # ``_NUMPY_UNARY`` (an op that clips its input has zero slope outside the clip).
-def _sigmoid(a: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-np.clip(a, -50.0, 50.0)))
-
-
 _UNARY_DERIV: dict[str, Callable[[np.ndarray, np.ndarray], np.ndarray]] = {
     # signature: (a, f(a)) -> f'(a)
     "square": lambda a, v: 2.0 * a,
@@ -199,8 +194,7 @@ class Program:
         if op == "-":
             return l - r
         if op == "*":
-            prod = l * r
-            return np.where(np.isfinite(prod), prod, np.nan)
+            return _finite(l * r)
         if op == "/":
             return l / np.where(np.abs(r) < 1e-9, np.nan, r)
         if op == POW_TOKEN:
@@ -511,17 +505,14 @@ def _projected(
         return np.full(n, penalty), np.zeros((n, m)), float("inf")
     full = n_ok == n
     if full:
-        f, Jf = v, J
-        yc = yc_full if yc_full is not None else y - y.sum() / n
-        yo = y
+        f, Jf, yo = v, J, y
     else:
         f, Jf, yo = v[ok], J[ok], y[ok]
-        yc = yo - yo.sum() / n_ok
     if not affine:
         res = yo - f
         jac_ok = -Jf
-        mse = float(res @ res) / n_ok
     else:
+        yc = yc_full if full and yc_full is not None else yo - yo.sum() / n_ok
         # `sum()/n` rather than `mean()`: same value, a fraction of the
         # per-call overhead, and this runs once per optimiser step.
         fc = f - f.sum() / n_ok
@@ -537,7 +528,7 @@ def _projected(
             col_mean = (np.ones(n_ok) @ Jf) / n_ok
             db1 = (yc @ Jf - (2.0 * b1) * (fc @ Jf)) / sff
             jac_ok = fc[:, None] * (-db1) - b1 * (Jf - col_mean)
-        mse = float(res @ res) / n_ok
+    mse = float(res @ res) / n_ok
     if full:
         return res, jac_ok, mse
     r = np.full(n, penalty)
@@ -662,7 +653,7 @@ def fit_theta(
     penalty = 10.0 * max(y_scale, 1e-6) + 1.0
 
     cache: dict[str, Any] = {"x": None}
-    yc_full = y - y.mean() if n else y
+    yc_full = y - y.mean() if n and affine and weights is None else None
     sqrt_w = None
     if weights is not None:
         w = np.asarray(weights, dtype=np.float64)
@@ -707,22 +698,28 @@ def fit_theta(
         if n_solve is not None and len(starts) > n_solve:
             # Screen on values alone: no Jacobian is needed to rank starts.
             # Stable sort: ties keep the caller's order, so theta = 1 leads.
-            losses = [_value_mse(program, arrays, y, st, n, affine, sqrt_w) for st in starts]
+            losses = [_value_mse(program, arrays, y, st, affine, sqrt_w) for st in starts]
             order = sorted(range(len(starts)), key=lambda i: losses[i])
             starts = [starts[i] for i in order[:n_solve]]
         return _run_starts(both, solve, starts, max_nfev, early_exit_mse, early_exit_nfev)
 
 
-def _value_mse(program, arrays, y, theta, n, affine, sqrt_w) -> float:
+def _value_mse(program, arrays, y, theta, affine, sqrt_w) -> float:
     """MSE of the best affine fit at ``theta``, from values only (no Jacobian)."""
-    v = program.evaluate(arrays, theta, n)
+    v = program.evaluate(arrays, theta, len(y))
     if v is None:
         return float("inf")
     ok = np.isfinite(v)
-    if int(ok.sum()) < 2:
+    count = np.count_nonzero(ok)
+    if count < 2:
         return float("inf")
-    f, yo = v[ok], y[ok]
-    w = None if sqrt_w is None else sqrt_w[ok] ** 2
+    if count == len(y):
+        f, yo = v, y
+    else:
+        f, yo = v[ok], y[ok]
+        if sqrt_w is not None:
+            sqrt_w = sqrt_w[ok]
+    w = None if sqrt_w is None else sqrt_w ** 2
     if w is None:
         if not affine:
             r = yo - f
@@ -734,6 +731,8 @@ def _value_mse(program, arrays, y, theta, n, affine, sqrt_w) -> float:
         r = yc - b1 * fc
         return float(r @ r) / f.size
     sw = float(w.sum())
+    if sw <= 0:
+        return float("inf")
     if not affine:
         r = yo - f
         return float(w @ (r * r)) / sw
@@ -780,12 +779,3 @@ def default_starts(m: int, n_random: int, rng: np.random.Generator) -> list[np.n
     for _ in range(n_random):
         starts.append(rng.standard_normal(m))
     return starts
-
-
-def timed(fn: Callable[..., Any], stats: FitStats, *args: Any, **kwargs: Any) -> Any:
-    t0 = time.perf_counter()
-    try:
-        return fn(*args, **kwargs)
-    finally:
-        stats.seconds += time.perf_counter() - t0
-        stats.n_fits += 1

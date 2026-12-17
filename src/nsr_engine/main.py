@@ -16,6 +16,7 @@ from nsr_engine import (
     optimize_constants,
     optimize_front,
 )
+from nsr_engine.engine import _BOOST_MODES, _DEFAULT_METRIC_Q
 from nsr_engine.pipeline import (
     blocked_time_series_splits,
     evaluate_with_sympy,
@@ -336,10 +337,10 @@ def parse_args() -> argparse.Namespace:
     fc.add_argument("--template", default=None,
                     help="Sympy skeleton with holes G1(x1, x2), ... and free "
                     "constants C to search inside (single fit, no boosting).")
-    fc.add_argument("--metric-q", type=float, default=8.0,
-                    help="Exponent q of --score-metric lp (default 8).")
+    fc.add_argument("--metric-q", type=float, default=_DEFAULT_METRIC_Q,
+                    help="Exponent q of --score-metric lp (default %(default)g).")
     fc.add_argument("--boost-mode",
-                    choices=("additive", "multiplicative", "log_multiplicative"),
+                    choices=_BOOST_MODES,
                     default="additive",
                     help="Boost a sum of terms (default), a product of affine "
                     "factors fitted on the ratio y/y_hat ('multiplicative'), or a "
@@ -384,14 +385,11 @@ def parse_args() -> argparse.Namespace:
     )
     layers.add_argument(
         "--refine-max-free-consts",
-        "--max-free-consts",
-        dest="refine_max_free_consts",
         type=int,
         default=12,
         help=(
             "Skip constant optimization (layer 2) for expressions with more "
-            "free constants. --max-free-consts is a deprecated alias; the "
-            "in-search cap is --search-max-free-consts."
+            "free constants. Set the search limit with --search-max-free-consts."
         ),
     )
     layers.add_argument(
@@ -428,16 +426,6 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
-    import sys
-
-    if "--max-free-consts" in sys.argv[1:] or any(
-        a.startswith("--max-free-consts=") for a in sys.argv[1:]
-    ):
-        print(
-            "[nsr] warning: --max-free-consts is deprecated; use "
-            "--refine-max-free-consts (layer 2) or --search-max-free-consts "
-            "(in-search fitting)"
-        )
     args = parser.parse_args()
 
     if args.input_csv is not None and args.target_col is None:
@@ -487,6 +475,8 @@ def _build_engine(args: argparse.Namespace, *, cache_prefix: str | None = None) 
     """
     return NSREngine(
         boosting=False,
+        # _fit_front owns layer 2, including its opt-in flag and fit budget.
+        refine_constants=False,
         # The CLI applies the accuracy layers *after* the fit and saves the
         # front it finally prints, which is not the one the engine would write
         # here -- and under boosting there would be one file per round.
@@ -532,7 +522,6 @@ def _build_engine(args: argparse.Namespace, *, cache_prefix: str | None = None) 
         const_early_exit=args.const_early_exit,
         n_jobs=args.n_jobs,
         pow_domain=args.pow_domain,
-        refine_max_free_consts=args.refine_max_free_consts,
         metric_q=args.metric_q,
         template=args.template,
         diversity_bonus=args.diversity_bonus,
@@ -548,17 +537,11 @@ def _fit_front(args: argparse.Namespace, X, y, *, cache_prefix: str | None = Non
         "max_free_consts": args.refine_max_free_consts,
         "fit_subsample": args.fit_subsample,
     }
-    refiner = (
-        functools.partial(optimize_constants, **const_opt_kwargs)
-        if args.constant_opt
-        else None
-    )
-
     if not args.boosting or args.template is not None:
         front = _build_engine(args, cache_prefix=cache_prefix).fit(X, y)
         if not args.constant_opt:
             return front
-        return optimize_front(front, X, y, **const_opt_kwargs)
+        return optimize_front(front, X, y, metric_q=args.metric_q, **const_opt_kwargs)
 
     if args.score_metric != "mse":
         print(
@@ -581,7 +564,10 @@ def _fit_front(args: argparse.Namespace, X, y, *, cache_prefix: str | None = Non
         engine_factory,
         max_rounds=args.boosting_max_rounds,
         min_gain=args.boosting_min_gain,
-        term_refiner=refiner,
+        term_refiner=(
+            functools.partial(optimize_constants, **const_opt_kwargs)
+            if args.constant_opt else None
+        ),
         term_selection=args.term_selection,
         mode=args.boost_mode,
         metric_q=args.metric_q,

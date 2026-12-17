@@ -36,7 +36,6 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from nsr_engine.freeconst import (
-    FREE_CONST_TOKEN,
     PARAM_UNARY_OPS,
     POW_TOKEN,
     Program,
@@ -291,7 +290,3 @@ def compile_template(
             return None
         holes.append(prog)
     return TemplateProgram(template=template, holes=holes, tokens=tuple(tokens))
-
-
-def hole_count(tokens: Sequence[str]) -> int:
-    return sum(1 for t in tokens if t == FREE_CONST_TOKEN)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import keyword
 import math
+import re
 import time
 from collections import Counter
 
@@ -14,7 +15,7 @@ import torch
 from nsr_engine._expr import eval_sympy_on, require_sympy
 from nsr_engine._neural_policy import PrefixPolicy
 from nsr_engine.engine import _time_budget
-from nsr_engine.freeconst import fit_theta
+from nsr_engine.freeconst import count_params, fit_theta
 from nsr_engine.pareto import ParetoFront, ParetoPoint
 from nsr_engine.relative import positive_targets, signed_relative
 
@@ -42,6 +43,9 @@ def configure(engine):
     if ((engine.constant_fit == "custom") != (engine.const_optimizer is not None)
             or (engine.const_optimizer is not None and not callable(engine.const_optimizer))):
         raise ValueError("const_optimizer requires constant_fit='custom' or an omitted solver")
+    config = getattr(engine, "neural_config", None)
+    if config is not None and config.decomposition.enabled and engine.discovery_mode != "hierarchical":
+        raise ValueError("numerical decomposition requires discovery_mode='hierarchical'")
     if engine.max_depth is None:
         engine.max_depth = engine.max_len
     if engine.max_nodes is None:
@@ -78,6 +82,23 @@ def node_count(expr, cap):
     return count
 
 
+_EXPONENT = re.compile(r"[0-9.][eE]([+-]?[0-9]+)")
+
+
+def check_literals(text):
+    """Reject numeric literals outside float64 range before SymPy parses them.
+
+    Exact export can fold fitted constants such as exp(c) into one Float whose
+    decimal exponent has billions of digits. Parsing it runs in C code that the
+    export time budget cannot interrupt, so it is refused here.
+    """
+    if len(text) > 32768:
+        raise ValueError("serialization_length")
+    for match in _EXPONENT.finditer(text):
+        if abs(int(match.group(1))) > 308:
+            raise ValueError("serialization_range")
+
+
 def _export(program, theta, arrays, X, y, cap):
     sp = require_sympy()
     pred = program.evaluate(arrays, theta, len(y))
@@ -88,8 +109,7 @@ def _export(program, theta, arrays, X, y, cap):
     with _time_budget(2.0):
         expr = program.to_sympy(theta, sp.Symbol, sp, exact=True)
         text = str(expr)
-        if len(text) > 32768:
-            raise ValueError("serialization_length")
+        check_literals(text)
         restored = sp.sympify(text)
         if str(restored) != text:
             raise ValueError("unstable_serialization")
@@ -116,6 +136,7 @@ def _candidate(engine, key, arrays, X, y, attempt, incumbent=None):
         raise ValueError("constant_cap")
     stats = engine.const_fit_stats_
     theta = ()
+    fit_loss = None
     failures = stats.extra.get("solver_failures", 0)
     if m:
         starts = engine._starts(key, m)
@@ -125,7 +146,7 @@ def _candidate(engine, key, arrays, X, y, attempt, incumbent=None):
         start_time = time.perf_counter()
         stats.n_fits += 1
         try:
-            fitted, _, early = fit_theta(
+            fitted, fit_loss, early = fit_theta(
                 program, arrays, y, starts=starts, affine=False, objective=engine.score_metric,
                 optimizer=engine.const_optimizer, constant_fit=engine.constant_fit,
                 max_nfev=engine.refine_max_nfev if full else engine.const_fit_max_nfev,
@@ -136,7 +157,12 @@ def _candidate(engine, key, arrays, X, y, attempt, incumbent=None):
             theta = tuple(map(float, fitted))
         finally:
             stats.seconds += time.perf_counter() - start_time
-    expr, size, error, worst = _export(program, theta, arrays, X, y, engine.max_nodes)
+    try:
+        expr, size, error, worst = _export(program, theta, arrays, X, y, engine.max_nodes)
+    except Exception as exc:
+        # Keep the fit for the recorder: export can fail after a good fit.
+        exc.theta, exc.fit_loss = theta, fit_loss
+        raise
     return ParetoPoint(
         equation=str(expr), sympy_expr=expr, complexity=size, mse=error,
         score_metric=engine.score_metric, n_free_consts=m, theta=theta,
@@ -190,8 +216,8 @@ def _update(engine, policy, optimizer, trace, rewards):
     return metrics
 
 
-def discover(engine, X, y):
-    require_sympy()
+def prepare(engine, X, y):
+    """Validate raw inputs; return (DataFrame, float64 matrix, y, positional names)."""
     y = positive_targets(y)
     matrix = np.asarray(X, dtype=np.float64)
     if (matrix.ndim != 2 or len(matrix) != len(y) or not matrix.shape[1]
@@ -204,8 +230,20 @@ def discover(engine, X, y):
     ):
         raise ValueError("use unique Python identifiers for feature names or pass a numeric array")
     X = pd.DataFrame(matrix, columns=columns)
-    arrays = dict(zip(features, matrix.T))
     engine._reset_fit_state(features)
+    return X, matrix, y, features
+
+
+def discover(engine, X, y):
+    require_sympy()
+    config = getattr(engine, "neural_config", None)
+    if config is not None and config.guided:
+        from nsr_engine.guided import discover_guided
+
+        return discover_guided(engine, X, y, config)
+    X, matrix, y, features = prepare(engine, X, y)
+    arrays = dict(zip(features, matrix.T))
+    recorder = _recorder(engine, config, X, matrix, y, features)
     lib = engine._library(features, torch.device("cpu"))
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(engine.random_state)
@@ -237,11 +275,20 @@ def discover(engine, X, y):
         for key in trace.tokens:
             attempts += 1
             if key not in cache:
+                if recorder is not None:
+                    started, before = time.perf_counter(), dict(stats.extra)
+                failure = None
+                fit = (None, None)
                 try:
                     cache[key] = _candidate(engine, key, arrays, X, y, attempts)
                 except (ValueError, ArithmeticError, TimeoutError, RecursionError, TypeError) as exc:
-                    invalid[str(exc) if isinstance(exc, ValueError) else type(exc).__name__] += 1
+                    failure = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                    invalid[failure] += 1
                     cache[key] = None
+                    fit = (getattr(exc, "theta", None), getattr(exc, "fit_loss", None))
+                if recorder is not None:
+                    _record(recorder, engine, key, attempts, "screen", cache[key], failure,
+                            started, before, fit)
             p = cache[key]
             rewards.append(-math.inf if p is None else
                            -math.log(engine.reward_epsilon + p.score) - lam * p.complexity)
@@ -256,12 +303,24 @@ def discover(engine, X, y):
         for p in list(points):
             if not 0 < p.n_free_consts <= engine.refine_max_free_consts or p.score == 0:
                 continue
+            if recorder is not None:
+                started, before = time.perf_counter(), dict(stats.extra)
             try:
                 improved = _candidate(engine, p.provenance["prefix"], arrays, X, y,
                                       p.provenance["attempt"], p)
-            except (ValueError, ArithmeticError, TimeoutError, RecursionError, TypeError):
+            except (ValueError, ArithmeticError, TimeoutError, RecursionError, TypeError) as exc:
                 stats.extra["failed_refits"] = stats.extra.get("failed_refits", 0) + 1
+                if recorder is not None:
+                    _record(recorder, engine, p.provenance["prefix"], p.provenance["attempt"],
+                            "full", None,
+                            str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                            started, before,
+                            (getattr(exc, "theta", None), getattr(exc, "fit_loss", None)))
                 continue
+            if recorder is not None:
+                _record(recorder, engine, improved.provenance["prefix"],
+                        improved.provenance["attempt"], "full", improved, None,
+                        started, before, (None, None))
             # A refit may change the exported size. Keep both tradeoffs.
             if improved.score <= p.score:
                 points.append(improved)
@@ -269,7 +328,48 @@ def discover(engine, X, y):
     for p in points:
         p.n_const_fits, p.const_fit_seconds = stats.n_fits, stats.seconds
     engine.discovery_stats_.update(attempts=attempts, unique=len(cache), cache_hits=attempts - len(cache))
+    if recorder is not None:
+        recorder.close()
+        engine.discovery_stats_["recorder"] = recorder.summary()
     reason = None if points else f"no eligible expression in {attempts} attempts: {dict(invalid)}"
     front = ParetoFront(points, empty_reason=reason)
     engine._save_front(front, X, y)
     return front
+
+
+def _recorder(engine, config, X, matrix, y, features):
+    if config is None or not config.recorder.enabled:
+        return None
+    from nsr_engine._structure import data_fingerprint
+    from nsr_engine.recorder import CandidateRecorder
+
+    r = config.recorder
+    return CandidateRecorder(
+        path=r.path, max_records=r.max_records,
+        header=dict(features=features, columns=list(X.columns),
+                    data_fingerprint=data_fingerprint(matrix, y), config=config.to_dict(),
+                    config_fingerprint=config.fingerprint(), seed=engine.random_state,
+                    pow_domain=engine.pow_domain, solver=engine.constant_fit,
+                    screen_nfev=engine.const_fit_max_nfev, refine_nfev=engine.refine_max_nfev,
+                    starts=list(engine.const_screen_starts), n_random_starts=engine.n_random_starts),
+        rows=dict(X=matrix, y=y) if r.store_rows else None)
+
+
+def _record(recorder, engine, key, attempt, stage, point, failure, started, before, fit):
+    """Screening record. ``fit`` is (theta, loss) kept from a fit whose export failed;
+    ``loss`` is the fitted loss when known, ``exported_loss`` the exported score."""
+    extra = engine.const_fit_stats_.extra
+    if point is None:
+        theta = None if fit[0] is None else list(fit[0])
+        loss, exported = fit[1], None
+    else:
+        theta = list(point.theta)
+        loss = exported = point.score
+    recorder.record(
+        prefix=key, attempt=attempt, stage=stage, theta=theta, loss=loss, exported_loss=exported,
+        nodes=None if point is None else point.complexity, failure=failure,
+        n_params=count_params(key),
+        solver_work={k: extra.get(k, 0) - before.get(k, 0)
+                     for k in ("evaluations", "lp_calls", "solver_failures", "invalid_starts")},
+        seconds=time.perf_counter() - started, policy_seed=engine.random_state,
+    )

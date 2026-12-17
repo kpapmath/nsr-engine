@@ -19,9 +19,9 @@ each passed to :class:`~nsr_engine.NSREngine`:
     signals and live plots; the return value is ignored.
 
 ``candidate_filter(tokens) -> bool``
-    Called on each sampled token tuple before it is evaluated.  ``False``
-    scores it as invalid (reward -1) and keeps it out of the pool -- for
-    domain rules the grammar cannot express, such as "no ``log`` of ``x2``".
+    Called once per distinct token tuple in a batch before fitting or scoring.
+    Returning ``False`` gives every copy reward -1 and keeps the expression
+    out of the pool. Use it for rules such as "no ``log`` of ``x2``".
 """
 
 from __future__ import annotations

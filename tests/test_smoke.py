@@ -954,3 +954,30 @@ def test_cli_rejects_an_inverted_minmax_range(monkeypatch):
 
     with pytest.raises(SystemExit):
         parse_args()
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_uneven_folds_keep_training_order_and_target_alignment(shuffle):
+    X, y = _make_data(n=17)
+    order = np.random.default_rng(42).permutation(17) if shuffle else np.arange(17)
+    folds = k_fold_splits(X, y, n_splits=4, shuffle=shuffle, seed=42)
+    for fold, held_out in zip(folds, np.array_split(order, 4), strict=True):
+        train = np.setdiff1d(np.arange(17), held_out)
+        pd.testing.assert_frame_equal(fold.X_train, X.iloc[train].reset_index(drop=True))
+        pd.testing.assert_series_equal(fold.y_train, y.iloc[train].reset_index(drop=True))
+        pd.testing.assert_frame_equal(fold.X_eval, X.iloc[held_out].reset_index(drop=True))
+        pd.testing.assert_series_equal(fold.y_eval, y.iloc[held_out].reset_index(drop=True))
+
+
+@pytest.mark.parametrize("split", [blocked_time_series_splits, expanding_window_splits])
+def test_uneven_time_windows_keep_larger_blocks_first(split):
+    X, y = _make_data(n=18)
+    blocks = np.array_split(np.arange(18), 5)
+    folds = list(split(X, y, n_splits=4))
+    assert len(folds) == 4
+    for i, fold in enumerate(folds, start=1):
+        train = blocks[i-1] if split is blocked_time_series_splits else np.concatenate(blocks[:i])
+        pd.testing.assert_frame_equal(fold.X_train, X.iloc[train].reset_index(drop=True))
+        pd.testing.assert_series_equal(fold.y_eval, y.iloc[blocks[i]].reset_index(drop=True))
+    with pytest.raises(ValueError, match="same number of rows"):
+        list(split(X, y.iloc[:-1], n_splits=4))

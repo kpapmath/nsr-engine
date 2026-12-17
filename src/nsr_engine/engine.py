@@ -61,24 +61,25 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
-from nsr_engine.pareto import ParetoFront, ParetoPoint
+from nsr_engine.freeconst import (
+    FREE_CONST_TOKEN as _FREE_CONST_TOKEN,
+    PARAM_UNARY_OPS as _PARAM_UNARY_OPS,
+    POW_DOMAINS,
+    POW_TOKEN as _POW_TOKEN,
+    _finite as _finite_np,
+)
+from nsr_engine.pareto import ParetoFront, ParetoPoint, _MAXIMIZE_METRICS, _nondominated
 
 if TYPE_CHECKING:
     from nsr_engine.memmap_store import MemmapDataset
-
-try:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-
-    _TORCH_AVAILABLE = True
-except ImportError:
-    _TORCH_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
 # Token vocabulary constants
@@ -96,10 +97,7 @@ _CONST_TOKENS: tuple[str, ...] = ("-1.0", "-0.5", "0.5", "1.0", "2.0")
 # * ``"powC"`` (``|a|**C``) and ``"expC"`` (``exp(C*a)``) are unary shortcuts
 #   carrying their own free constant, opt-in through ``unary_ops`` and only
 #   available when constants are free.
-_FREE_CONST_TOKEN = "C"
-_POW_TOKEN = "pow"
 _SUPPORTED_BINARY_OPS: tuple[str, ...] = ("+", "-", "*", "/", _POW_TOKEN)
-_PARAM_UNARY_OPS: tuple[str, ...] = ("powC", "expC")
 _CONST_MODES: tuple[str, ...] = ("fixed", "free", "both")
 _BOOST_MODES: tuple[str, ...] = ("additive", "multiplicative", "log_multiplicative")
 
@@ -127,11 +125,6 @@ _WEIGHT_KEY = "__weight__"
 # Every numeric branch is NaN/inf-safe: values are computed in the array dtype
 # (float32 during training), restricted-domain ops guard their input, and
 # non-finite results collapse to NaN so affine scoring can mask them out.
-
-def _finite_np(x: "np.ndarray") -> "np.ndarray":
-    """Replace +/-inf with NaN so downstream scoring can mask them out."""
-    return np.where(np.isfinite(x), x, np.nan)
-
 
 _NUMPY_UNARY: dict[str, Any] = {
     "square": lambda a: a ** 2,
@@ -339,7 +332,7 @@ def _build_vocab(
 # ---------------------------------------------------------------------------
 
 def _eval_prefix_numpy(
-    tokens: list[str],
+    tokens: Sequence[str],
     arrays: dict[str, np.ndarray],
     n_rows: int,
     pow_domain: str = "abs",
@@ -372,7 +365,7 @@ def _eval_prefix_numpy(
                 return None
             with np.errstate(over="ignore", invalid="ignore"):
                 prod = l * r
-                return np.where(np.isfinite(prod), prod, np.nan)
+                return _finite_np(prod)
         if tok == "/":
             l, r = _rec(), _rec()
             if l is None or r is None:
@@ -444,8 +437,13 @@ def _affine_residual(
         return None
     pred = np.asarray(pred, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
-    mp = float(pred.mean())
-    my = float(y.mean())
+    # Exponentials can be finite individually but overflow the sum.
+    # An undefined intercept cannot be ranked or used for policy training.
+    with np.errstate(over="ignore", invalid="ignore"):
+        mp = float(pred.mean())
+        my = float(y.mean())
+    if not (math.isfinite(mp) and math.isfinite(my)):
+        return None
     pc = pred - mp
     yc = y - my
     var_p = float(np.dot(pc, pc))
@@ -518,7 +516,7 @@ def _metric_from_residuals(
     if metric == "mape":
         denom = np.maximum(np.abs(y), _METRIC_EPS)
         return float(np.mean(np.abs(resid) / denom) * 100.0)
-    if metric in {"r2", "adjusted_r2"}:
+    if metric in _MAXIMIZE_METRICS:
         n = int(y.size)
         if n == 0:
             return float("nan")
@@ -531,7 +529,7 @@ def _metric_from_residuals(
 
 
 def _metric_to_loss(value: float, metric: str) -> float:
-    if metric in {"r2", "adjusted_r2"}:
+    if metric in _MAXIMIZE_METRICS:
         return max(1.0 - value, 0.0)
     return value
 
@@ -559,28 +557,24 @@ def _target_metric_scale(
     y: np.ndarray, metric: str, q: float = _DEFAULT_METRIC_Q
 ) -> float:
     y = np.asarray(y, dtype=np.float64)
-    if y.size == 0:
+    if y.size == 0 or metric in _MAXIMIZE_METRICS:
         return 1.0
+    if metric == "mape":
+        return 100.0
+    if metric in _CUSTOM_METRICS:
+        return max(float(_CUSTOM_METRICS[metric][1](y)), _METRIC_EPS)
     centered = y - float(np.mean(y))
-    if metric in {"minimax", "lp", "max_rel"}:
+    if metric in _WORST_CASE_METRICS:
         # The metric's value for the best constant model, as for the others.
         scale = _metric_from_residuals(centered, metric, y=y, **_q_kw(metric, q))
         if not math.isfinite(scale):
             scale = 1.0
-    elif metric in _CUSTOM_METRICS:
-        scale = float(_CUSTOM_METRICS[metric][1](y))
     elif metric == "mse":
         scale = float(np.mean(centered * centered))
     elif metric == "rmse":
         scale = float(math.sqrt(float(np.mean(centered * centered))))
-    elif metric == "mae":
+    elif metric in {"mae", "mbd"}:
         scale = float(np.mean(np.abs(centered)))
-    elif metric == "mape":
-        scale = 100.0
-    elif metric == "mbd":
-        scale = float(np.mean(np.abs(centered)))
-    elif metric in {"r2", "adjusted_r2"}:
-        scale = 1.0
     else:
         raise ValueError(f"unsupported score_metric={metric!r}")
     return max(scale, _METRIC_EPS)
@@ -851,86 +845,11 @@ def _needs_program(tokens: Any) -> bool:
     )
 
 
-def _to_sympy(
-    tokens: list[str], theta: tuple[float, ...] | None = None
-) -> tuple[str, Any] | None:
-    """Convert a prefix token list to a sympy expression.
-
-    ``theta`` (new in 0.10.0) supplies the fitted value of each free constant.
-    """
-    try:
-        import sympy as sp
-    except ImportError:
-        return None
-
-    pos_ref = [0]
-    umap = _sympy_unary_map(sp)
-
-    def _rec() -> Any:
-        if pos_ref[0] >= len(tokens):
-            return None
-        tok = tokens[pos_ref[0]]
-        pos_ref[0] += 1
-
-        if tok in ("+", "-", "*", "/"):
-            l, r = _rec(), _rec()
-            if l is None or r is None:
-                return None
-            if tok == "+":
-                return l + r
-            if tok == "-":
-                return l - r
-            if tok == "*":
-                return l * r
-            return l / (r + sp.Float(1e-9))
-
-        if tok in umap:
-            a = _rec()
-            return None if a is None else umap[tok](a)
-
-        if tok in _CONST_VALUES:
-            return sp.Float(_CONST_VALUES[tok])
-
-        return sp.Symbol(tok)
-
-    program = None
-    if _needs_program(tokens):
-        from nsr_engine.freeconst import compile_prefix
-
-        program = compile_prefix(tokens)
-        if program is None:
-            return None
-
-    limit = _budget_seconds("NSR_CONVERT_TIMEOUT_S", _CONVERT_TIMEOUT_S)
-    try:
-        with _time_budget(limit):
-            expr = (
-                _rec() if program is None
-                else program.to_sympy(theta, sp.Symbol, sp)
-            )
-    except (TimeoutError, RecursionError):
-        return None
-    if expr is None:
-        return None
-
-    try:
-        simplified = _bounded_simplify(expr)
-    except Exception:
-        simplified = expr
-    try:
-        with _time_budget(limit):
-            eq_str = str(simplified)
-    except Exception:
-        return None
-
-    return eq_str, simplified
-
-
 # ---------------------------------------------------------------------------
 # GRU policy
 # ---------------------------------------------------------------------------
 
-class _GRUPolicy(nn.Module):  # type: ignore[misc]
+class _GRUPolicy(nn.Module):
     """Single-layer GRU that emits logits over the token vocabulary step-by-step."""
 
     def __init__(self, vocab_size: int, embed_dim: int, hidden_dim: int) -> None:
@@ -949,15 +868,6 @@ class _GRUPolicy(nn.Module):  # type: ignore[misc]
         emb = self.embed(token_ids)
         hidden = self.gru_cell(emb, hidden)
         return self.proj(hidden), hidden
-
-    def step(
-        self,
-        token_id: torch.Tensor,
-        hidden: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """One GRU step for a single sequence. Returns (logits, new_hidden)."""
-        logits, hidden = self.step_batch(token_id, hidden)
-        return logits[0], hidden
 
     def init_hidden(self, device: torch.device, batch_size: int = 1) -> torch.Tensor:
         return torch.zeros(batch_size, self.hidden_dim, device=device)
@@ -1240,22 +1150,25 @@ def _sample_batch(
         logits = logits.masked_fill(~allow, -1e9)
         log_p = F.log_softmax(logits, dim=-1)
 
+        probs = log_p.exp()
         with torch.no_grad():
-            probs = log_p.exp()
             bad = (~torch.isfinite(probs).all(dim=1)) | (probs.sum(dim=1) < 1e-30)
             if bad.any():
-                probs[bad] = allow[bad].float()
-            ids = torch.multinomial(probs, 1).squeeze(1)
+                # Preserve the original probabilities for entropy and its gradient.
+                weights = torch.where(bad[:, None], allow.float(), probs)
+            else:
+                weights = probs
+            ids = torch.multinomial(weights, 1).squeeze(1)
 
         step_lp = log_p.gather(1, ids.unsqueeze(1)).squeeze(1)
         step_lp = torch.nan_to_num(step_lp, nan=0.0, posinf=0.0, neginf=-50.0)
         act_f = active.float()
         seq_log_prob = seq_log_prob + step_lp * act_f
-        ent = -(log_p.exp() * log_p).sum(dim=1)
+        ent = -(probs * log_p).sum(dim=1)
         entropy_sum = entropy_sum + ent * act_f
 
-        sampled_ids.append(torch.where(active, ids, torch.zeros_like(ids)))
-        step_active.append(active.clone())
+        sampled_ids.append(ids)
+        step_active.append(active)
 
         arity_remaining = arity_remaining + (lib.arity[ids] - 1) * active.long()
         track.advance(token_ids, arity_remaining, active)
@@ -1264,12 +1177,12 @@ def _sample_batch(
         if not bool(active.any()):
             break
 
-    ids_mat = torch.stack(sampled_ids, dim=1).cpu().numpy()
-    act_mat = torch.stack(step_active, dim=1).cpu().numpy()
-    n_steps = ids_mat.shape[1]
+    # Each row is active for a contiguous prefix of the sampled steps.
+    ids_mat = torch.stack(sampled_ids, dim=1).tolist()
+    lengths = torch.stack(step_active, dim=1).sum(dim=1).tolist()
     sequences = [
-        [lib.vocab[ids_mat[i, t]] for t in range(n_steps) if act_mat[i, t]]
-        for i in range(b)
+        [lib.vocab[token] for token in row[:length]]
+        for row, length in zip(ids_mat, lengths)
     ]
     return sequences, seq_log_prob, entropy_sum
 
@@ -1277,7 +1190,7 @@ def _sample_batch(
 def _sequence_log_probs(
     policy: _GRUPolicy,
     lib: _TokenLibrary,
-    sequences: list[list[str]],
+    sequences: Sequence[Sequence[str]],
     max_len: int,
     device: torch.device,
     constrain: bool,
@@ -1296,12 +1209,12 @@ def _sequence_log_probs(
     if span == 0:
         return torch.zeros(b, device=device)
 
-    ids = torch.zeros(b, span, dtype=torch.long, device=device)
-    active_mat = torch.zeros(b, span, dtype=torch.bool, device=device)
-    for i, seq in enumerate(sequences):
-        for t, tok in enumerate(seq[:span]):
-            ids[i, t] = lib.token_to_id[tok]
-            active_mat[i, t] = True
+    # One transfer per tensor instead of one device assignment per token.
+    ids = torch.tensor([
+        [lib.token_to_id[tok] for tok in seq[:length]] + [0] * (span - length)
+        for seq, length in zip(sequences, lengths)
+    ], dtype=torch.long, device=device)
+    active_mat = torch.arange(span, device=device) < torch.tensor(lengths, device=device)[:, None]
 
     hidden = policy.init_hidden(device, b)
     token_ids = torch.full((b,), lib.start_id, dtype=torch.long, device=device)
@@ -1666,6 +1579,11 @@ class NSREngine:
     unique_budget, max_attempts, train_policy, reward_epsilon:
         Optional limits on distinct prefixes and total samples, update switch
         and log reward offset for relative discovery. See docs/neural_discovery.md.
+    neural_config:
+        New in 0.12.0. A :class:`nsr_engine.neural_config.NeuralDiscoveryConfig`
+        (or its dict form) enabling the candidate recorder, progressive
+        fitting, domain reasoning, exploration control, dataset context and
+        numerical decomposition. ``None`` keeps the 0.11.0 search.
     """
 
     def __init__(
@@ -1747,11 +1665,8 @@ class NSREngine:
         max_attempts: int | None = None,
         train_policy: bool = True,
         reward_epsilon: float = 1e-12,
+        neural_config: Any = None,
     ) -> None:
-        if not _TORCH_AVAILABLE:
-            raise ImportError(
-                "torch is required for NSREngine.  Install with: pip install torch"
-            )
         if not 0.0 < ewma_alpha <= 1.0:
             raise ValueError(f"ewma_alpha must be in (0, 1] (got {ewma_alpha})")
         if pqt_k < 0:
@@ -1790,7 +1705,7 @@ class NSREngine:
         const_mode = const_mode.lower()
         if const_mode not in _CONST_MODES:
             raise ValueError(f"const_mode must be one of {_CONST_MODES} (got {const_mode!r})")
-        if pow_domain not in ("abs", "positive"):
+        if pow_domain not in POW_DOMAINS:
             raise ValueError(f"pow_domain must be 'abs' or 'positive' (got {pow_domain!r})")
         if boost_mode not in _BOOST_MODES:
             raise ValueError(f"boost_mode must be one of {_BOOST_MODES} (got {boost_mode!r})")
@@ -1969,13 +1884,16 @@ class NSREngine:
         self.max_attempts = max_attempts
         self.train_policy = train_policy
         self.reward_epsilon = reward_epsilon
+        from nsr_engine.neural_config import as_config
+
+        self.neural_config = as_config(neural_config)
         if score_metric == "max_abs_relative":
             from nsr_engine.discovery import configure
 
             configure(self)
         elif (discovery_mode != "flat" or constant_fit is not None or not train_policy
               or any(v is not None for v in (max_nodes, max_depth, unique_budget, max_attempts))
-              or reward_epsilon != 1e-12):
+              or reward_epsilon != 1e-12 or self.neural_config is not None):
             raise ValueError("neural discovery options require score_metric='max_abs_relative'")
 
     def _resolve_device(self) -> torch.device:
@@ -2119,30 +2037,37 @@ class NSREngine:
     def _score(
         self, pred: np.ndarray, y: np.ndarray, w: np.ndarray | None = None
     ) -> float | None:
-        if w is not None:
-            pred = np.asarray(pred, dtype=np.float64)
-            y = np.asarray(y, dtype=np.float64)
-            b0, b1 = 0.0, 1.0
-            if self.affine_reward:
-                fit = self._weighted_affine(pred, y, w)
+        result = self._score_with_coefficients(pred, y, w)
+        return None if result is None else result[0]
+
+    def _score_with_coefficients(
+        self, pred: np.ndarray, y: np.ndarray, w: np.ndarray | None = None
+    ) -> tuple[float, float, float] | None:
+        """Score aligned finite rows with the same metric and affine fit throughout."""
+        pred = np.asarray(pred, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        b0, b1 = 0.0, 1.0
+        if self.affine_reward:
+            if w is None:
+                fit = _affine_residual(pred, y)
                 if fit is None:
                     return None
-                b0, b1 = fit
-            return self._weighted_metric(y - (b0 + b1 * pred), y, w)
-        if self.affine_reward:
-            res = _affine_residual(pred, y)
-            if res is None:
-                return None
-            _, b0, b1 = res
-            resid = np.asarray(y, dtype=np.float64) - (
-                b0 + b1 * np.asarray(pred, dtype=np.float64)
+                _, b0, b1 = fit
+            else:
+                weighted = self._weighted_affine(pred, y, w)
+                if weighted is None:
+                    return None
+                b0, b1 = weighted
+            pred = b0 + b1 * pred
+        resid = y - pred
+        if w is None:
+            score = _metric_from_residuals(
+                resid, self.score_metric, y=y, n_params=1,
+                **_q_kw(self.score_metric, self.metric_q),
             )
         else:
-            resid = np.asarray(y, dtype=np.float64) - np.asarray(pred, dtype=np.float64)
-        return _metric_from_residuals(
-            resid, self.score_metric, y=y, n_params=1,
-            **_q_kw(self.score_metric, self.metric_q),
-        )
+            score = self._weighted_metric(resid, y, w)
+        return score, b0, b1
 
     # ------------------------------------------------------------------
     # Free constants / compiled evaluation (new in 0.10.0)
@@ -2570,7 +2495,8 @@ class NSREngine:
             self.step_subsample_size is not None
             and self.step_subsample_size < n_rows
         )
-        y_score_scale_full = self._step_scale(y_arr, arrays.get(_WEIGHT_KEY))
+        if not subsample:
+            y_score_scale_full = self._step_scale(y_arr, arrays.get(_WEIGHT_KEY))
 
         # Per-iteration row draw.  ``np.random.choice(arr, k, replace=False)`` is
         # O(n_rows): it permutes the entire index array to take k of them.  At
@@ -2609,14 +2535,7 @@ class NSREngine:
                 idx = subsample_rng.choice(n_rows, size=k, replace=False)
             step_arrays = {col: arr[idx] for col, arr in arrays.items()}
             step_y = y_arr[idx]
-            if _WEIGHT_KEY in step_arrays:
-                return step_arrays, step_y, self._step_scale(
-                    step_y, step_arrays[_WEIGHT_KEY]
-                )
-            finite_y = step_y[np.isfinite(step_y)]
-            return step_arrays, step_y, _target_metric_scale(
-                finite_y, self.score_metric, **_q_kw(self.score_metric, self.metric_q)
-            )
+            return step_arrays, step_y, self._step_scale(step_y, step_arrays.get(_WEIGHT_KEY))
 
         pool = self._sweep_lambdas(lib, sample_step, device)
         if not pool:
@@ -2767,32 +2686,9 @@ class NSREngine:
             if int(mask.sum()) < 2:
                 out.append((cand, *nan_row))
                 continue
-            pm = np.asarray(pred[mask], dtype=np.float64)
-            ym = y[mask]
             wm = arrays[_WEIGHT_KEY][mask] if _WEIGHT_KEY in arrays else None
-            b0, b1 = 0.0, 1.0
-            if self.affine_reward:
-                if wm is not None:
-                    wfit = self._weighted_affine(pm, ym, wm)
-                    if wfit is None:
-                        out.append((cand, *nan_row))
-                        continue
-                    b0, b1 = wfit
-                else:
-                    fit = _affine_residual(pm, ym)
-                    if fit is None:
-                        out.append((cand, *nan_row))
-                        continue
-                    _, b0, b1 = fit
-            resid = ym - (b0 + b1 * pm)
-            if wm is not None:
-                score = self._weighted_metric(resid, ym, wm)
-            else:
-                score = _metric_from_residuals(
-                    resid, self.score_metric, y=ym, n_params=1,
-                    **_q_kw(self.score_metric, self.metric_q),
-                )
-            out.append((cand, score, b0, b1))
+            result = self._score_with_coefficients(pred[mask], y[mask], wm)
+            out.append((cand, *(result or nan_row)))
         dropped = self.const_fit_stats_.nonfinite_dropped - dropped_before
         if dropped:
             print(
@@ -2876,10 +2772,7 @@ class NSREngine:
             idx = np.random.randint(train_lo, train_hi, size=step_n)
             step_arrays, step_y = store.gather(idx)
             step_arrays = self._standardize_arrays(step_arrays, inplace=True)
-            finite_y = step_y[np.isfinite(step_y)]
-            return step_arrays, step_y, _target_metric_scale(
-                finite_y, self.score_metric, **_q_kw(self.score_metric, self.metric_q)
-            )
+            return step_arrays, step_y, self._step_scale(step_y, None)
 
         pool = self._sweep_lambdas(lib, sample_step, device)
         if not pool:
@@ -2992,14 +2885,12 @@ class NSREngine:
         np.random.seed(seed)
 
         policy = _GRUPolicy(len(lib.vocab), self.embed_dim, self.hidden_dim).to(device)
-        optimizer = torch.optim.Adam(policy.parameters(), lr=self.lr)
+        learning = self.lr != 0.0
+        policy.requires_grad_(learning)
+        optimizer = torch.optim.Adam(policy.parameters(), lr=self.lr) if learning else None
         discovered: dict[tuple[str, ...], _OOCExpr] = {}
         hb = Heartbeat(f"nsr-train lambda={lam:.4g}", interval_s=30.0)
 
-        # Learning is frozen when lr == 0 (the random-search control): sampling
-        # still fills the candidate pool, but the whole policy-gradient/PQT block
-        # is a no-op, so skip it entirely for speed.
-        learning = self.lr > 0.0
         # A1 EWMA reward baseline and A2 priority queue, both reset per lambda.
         ewma_baseline: float | None = None
         pqt_heap: list[tuple[float, int, tuple[str, ...]]] = []
@@ -3022,73 +2913,71 @@ class NSREngine:
                 min_len=self._min_len_active,
             )
 
+            # Preserve first-seen order for fitting and the diversity bonus.
+            # Expand back to the full batch before the policy update.
+            keys = [tuple(tokens) for tokens in sequences]
+            iter_rewards = dict.fromkeys(keys, -1.0)
+            accepted = [
+                key for key in iter_rewards
+                if self.candidate_filter is None or self.candidate_filter(key)
+            ]
             if compiled:
-                new_keys = []
-                for tokens in sequences:
-                    key = tuple(tokens)
-                    if key in self._theta_cache or key in new_keys:
-                        continue
-                    if self.candidate_filter is not None and not self.candidate_filter(key):
-                        continue
-                    new_keys.append(key)
                 self._fit_new_keys(
-                    new_keys, step_arrays, step_y, lam, prev_q, step_score_scale
+                    [key for key in accepted if key not in self._theta_cache],
+                    step_arrays, step_y, lam, prev_q, step_score_scale,
                 )
 
-            iter_rewards: dict[tuple[str, ...], float] = {}
-            rewards: list[float] = []
-            for tokens in sequences:
-                key = tuple(tokens)
-                if key in iter_rewards:
-                    rewards.append(iter_rewards[key])
-                    continue
-
-                r = -1.0
+            step_w = step_arrays.get(_WEIGHT_KEY) if compiled else None
+            for key in accepted:
                 theta: tuple[float, ...] | None = None
-                if self.candidate_filter is not None and not self.candidate_filter(key):
-                    pred = None
-                elif compiled:
+                if compiled:
                     pred, theta = self._predict_candidate(key, step_arrays, step_n)
                 else:
-                    pred = _eval_prefix_numpy(tokens, step_arrays, step_n)
-                if pred is not None:
-                    valid_mask = step_y_finite & np.isfinite(pred)
-                    if valid_mask.sum() >= 2:
-                        step_w = step_arrays.get(_WEIGHT_KEY) if compiled else None
-                        score_val = self._score(
-                            pred[valid_mask], step_y[valid_mask],
-                            None if step_w is None else step_w[valid_mask],
-                        )
-                        if score_val is not None:
-                            score_loss = _metric_to_loss(score_val, self.score_metric)
-                            normalized_score = score_loss / step_score_scale
-                            penalty = lam * len(tokens)
-                            if self.lambda_relative:
-                                penalty /= max(1, self.max_len)
-                            r = 1.0 / (1.0 + normalized_score) - penalty
-                            if self.diversity_bonus > 0.0:
-                                skeleton = tuple(
-                                    "#c" if t in const_set else t for t in key
-                                )
-                                if skeleton not in seen_skeletons:
-                                    seen_skeletons.add(skeleton)
-                                    r += self.diversity_bonus
-                            if key not in discovered or score_loss < discovered[key].approx_mse:
-                                discovered[key] = _OOCExpr(
-                                    tokens=key,
-                                    complexity=(
-                                        self._complexity_of(key) if compiled
-                                        else len(tokens)
-                                    ),
-                                    approx_mse=score_loss,
-                                    theta=theta,
-                                )
+                    pred = _eval_prefix_numpy(key, step_arrays, step_n)
+                if pred is None:
+                    continue
+                valid_mask = step_y_finite & np.isfinite(pred)
+                n_valid = np.count_nonzero(valid_mask)
+                if n_valid < 2:
+                    continue
+                if n_valid == step_n and self.score_metric not in _CUSTOM_METRICS:
+                    score_val = self._score(pred, step_y, step_w)
+                else:
+                    score_val = self._score(
+                        pred[valid_mask], step_y[valid_mask],
+                        None if step_w is None else step_w[valid_mask],
+                    )
+                if score_val is None or not math.isfinite(score_val):
+                    continue
+                score_loss = _metric_to_loss(score_val, self.score_metric)
+                normalized_score = score_loss / step_score_scale
+                penalty = lam * len(key)
+                if self.lambda_relative:
+                    penalty /= max(1, self.max_len)
+                r = 1.0 / (1.0 + normalized_score) - penalty
+                if self.diversity_bonus > 0.0:
+                    skeleton = tuple(
+                        "#c" if t in const_set else t for t in key
+                    )
+                    if skeleton not in seen_skeletons:
+                        seen_skeletons.add(skeleton)
+                        r += self.diversity_bonus
+                if key not in discovered or score_loss < discovered[key].approx_mse:
+                    discovered[key] = _OOCExpr(
+                        tokens=key,
+                        complexity=(
+                            self._complexity_of(key) if compiled
+                            else len(key)
+                        ),
+                        approx_mse=score_loss,
+                        theta=theta,
+                    )
                 iter_rewards[key] = r
-                rewards.append(r)
+            rewards = [iter_rewards[key] for key in keys]
 
             # A2: refresh the priority queue with this batch's unique, valid
             # sequences, keeping the best ``pqt_k`` by reward.
-            if learning and self.pqt_k > 0:
+            if learning and self.pqt_k > 0 and self.pqt_weight > 0:
                 for key, r in iter_rewards.items():
                     if r <= -0.5 or key in pqt_seen:
                         continue
@@ -3104,9 +2993,10 @@ class NSREngine:
                         pqt_seen.add(key)
                         pqt_counter += 1
 
-            rewards_t = torch.tensor(rewards, dtype=torch.float32, device=device)
-            valid = rewards_t > -0.5
-            if learning and int(valid.sum()) >= 2:
+            if optimizer is not None:
+                rewards_t = torch.tensor(rewards, dtype=torch.float32, device=device)
+                valid = rewards_t > -0.5
+            if optimizer is not None and int(valid.sum()) >= 2:
                 # Phase-2a curriculum: anneal entropy from ``entropy_weight_start``
                 # down to ``entropy_weight`` (explore early, commit late), and ramp
                 # the PQT weight up from 0 over the first ``pqt_warmup_frac`` of the
@@ -3125,14 +3015,12 @@ class NSREngine:
                 else:
                     pqt_w = self.pqt_weight
 
-                loss = torch.zeros((), device=device)
-
                 # Risk-seeking term (Petersen et al. 2021): reinforce the elite
                 # (1 - elite_frac) quantile against the quantile baseline.
                 q = torch.quantile(rewards_t[valid], 1.0 - self.elite_frac)
                 elite = valid & (rewards_t >= q)
                 adv_q = (rewards_t - q).detach()
-                loss = loss - (adv_q[elite] * seq_log_probs[elite]).mean()
+                loss = -(adv_q[elite] * seq_log_probs[elite]).mean()
 
                 # A1 dense term: reinforce every above-baseline sample against an
                 # EWMA reward baseline, normalized, so the update is not driven by
@@ -3158,7 +3046,7 @@ class NSREngine:
                 # A2 PQT: MLE toward the best sequences discovered so far
                 # (weight ramped in over the warmup).
                 if self.pqt_k > 0 and pqt_heap and pqt_w > 0.0:
-                    pqt_seqs = [list(key) for _, _, key in pqt_heap]
+                    pqt_seqs = [key for _, _, key in pqt_heap]
                     pqt_logp = _sequence_log_probs(
                         policy, lib, pqt_seqs, self.max_len, device,
                         constrain=self.grammar_constraints,
@@ -3182,7 +3070,8 @@ class NSREngine:
                     f"  const_fits={st.n_fits} (early_exit={st.n_early_exit})"
                     f"  fit_time={st.seconds:.1f}s"
                 )
-                if len(valid_r) >= 2:
+                if (self.const_early_exit and self.score_metric == "mse"
+                        and step_w is None and len(valid_r) >= 2):
                     prev_q = float(np.quantile(valid_r, 1.0 - self.elite_frac))
             hb.beat(
                 f"iter {iteration + 1}/{self.n_iters}  "
@@ -3292,47 +3181,13 @@ class NSREngine:
         y_finite = np.isfinite(y)
         out: list[tuple[_OOCExpr, float, float, float]] = []
         for cand in candidates:
-            pred = _eval_prefix_numpy(list(cand.tokens), arrays, n)
-            if pred is None:
-                out.append((cand, float("nan"), 0.0, 1.0))
-                continue
-            mask = y_finite & np.isfinite(pred)
-            if int(mask.sum()) < 2:
-                out.append((cand, float("nan"), 0.0, 1.0))
-                continue
-            pm = pred[mask]
-            ym = y[mask]
-            if self.affine_reward:
-                fit = _affine_residual(pm, ym)
-                if fit is None:
-                    out.append((cand, float("nan"), 0.0, 1.0))
-                else:
-                    _, b0, b1 = fit
-                    resid = np.asarray(ym, dtype=np.float64) - (
-                        b0 + b1 * np.asarray(pm, dtype=np.float64)
-                    )
-                    out.append(
-                        (
-                            cand,
-                            _metric_from_residuals(
-                                resid, self.score_metric, y=ym, n_params=1
-                            ),
-                            b0,
-                            b1,
-                        )
-                    )
-            else:
-                resid = np.asarray(ym, dtype=np.float64) - np.asarray(pm, dtype=np.float64)
-                out.append(
-                    (
-                        cand,
-                        _metric_from_residuals(
-                            resid, self.score_metric, y=ym, n_params=1
-                        ),
-                        0.0,
-                        1.0,
-                    )
-                )
+            pred = _eval_prefix_numpy(cand.tokens, arrays, n)
+            result = None
+            if pred is not None:
+                mask = y_finite & np.isfinite(pred)
+                if np.count_nonzero(mask) >= 2:
+                    result = self._score_with_coefficients(pred[mask], y[mask])
+            out.append((cand, *(result or (float("nan"), 0.0, 1.0))))
         return out
 
     def _exact_score_streaming(
@@ -3359,11 +3214,10 @@ class NSREngine:
         syy = np.zeros(k_n)
         cnt = np.zeros(k_n, dtype=np.int64)
         bad = np.zeros(k_n, dtype=np.int64)
-        token_lists = [list(c.tokens) for c in candidates]
 
         def predict(k: int, arrays: dict[str, np.ndarray], n: int) -> np.ndarray | None:
             if not compiled:
-                return _eval_prefix_numpy(token_lists[k], arrays, n)
+                return _eval_prefix_numpy(candidates[k].tokens, arrays, n)
             prog = programs[k]
             if prog is None:
                 return None
@@ -3376,14 +3230,15 @@ class NSREngine:
             arrays = self._standardize_arrays(arrays, inplace=True)
             n = stop - start
             y_finite = np.isfinite(y)
-            for k, toks in enumerate(token_lists):
+            for k in range(k_n):
                 pred = predict(k, arrays, n)
                 if pred is None:
                     continue
-                mask = y_finite & np.isfinite(pred)
+                finite = np.isfinite(pred)
+                mask = y_finite & finite
                 if compiled and candidates[k].theta is not None:
-                    bad[k] += int((y_finite & ~np.isfinite(pred)).sum())
-                m = int(mask.sum())
+                    bad[k] += np.count_nonzero(y_finite & ~finite)
+                m = np.count_nonzero(mask)
                 if not m:
                     continue
                 pm = np.asarray(pred[mask], dtype=np.float64)
@@ -3417,43 +3272,28 @@ class NSREngine:
             cov = spy[k] - sp_[k] * sy[k] / n
             syy_c = syy[k] - sy[k] * sy[k] / n
             if not self.affine_reward:
+                b0, b1 = 0.0, 1.0
                 resid_sum = sy[k] - sp_[k]
                 mse = max((syy[k] - 2.0 * spy[k] + spp[k]) / n, 0.0)
-                if self.score_metric == "rmse":
-                    score = math.sqrt(mse)
-                elif self.score_metric == "mbd":
-                    score = abs(-resid_sum / n)
-                elif self.score_metric in {"r2", "adjusted_r2"}:
-                    score = _r2_from_sse(mse * n, syy_c, n, self.score_metric)
-                else:
-                    score = mse
-                out.append((cand, score, 0.0, 1.0))
             elif var_p < 1e-18:
+                b0, b1 = mean_y, 0.0
                 resid_sum = sy[k] - n * mean_y
                 mse = max(syy_c, 0.0) / n
-                if self.score_metric == "rmse":
-                    score = math.sqrt(mse)
-                elif self.score_metric == "mbd":
-                    score = abs(-resid_sum / n)
-                elif self.score_metric in {"r2", "adjusted_r2"}:
-                    score = _r2_from_sse(mse * n, syy_c, n, self.score_metric)
-                else:
-                    score = mse
-                out.append((cand, score, mean_y, 0.0))
             else:
                 b1 = cov / var_p
                 b0 = mean_y - b1 * mean_p
                 resid_sum = sy[k] - (n * b0 + b1 * sp_[k])
                 mse = max(syy_c - cov * cov / var_p, 0.0) / n
-                if self.score_metric == "rmse":
-                    score = math.sqrt(mse)
-                elif self.score_metric == "mbd":
-                    score = abs(-resid_sum / n)
-                elif self.score_metric in {"r2", "adjusted_r2"}:
-                    score = _r2_from_sse(mse * n, syy_c, n, self.score_metric)
-                else:
-                    score = mse
-                out.append((cand, score, b0, b1))
+
+            if self.score_metric == "rmse":
+                score = math.sqrt(mse)
+            elif self.score_metric == "mbd":
+                score = abs(-resid_sum / n)
+            elif self.score_metric in _MAXIMIZE_METRICS:
+                score = _r2_from_sse(mse * n, syy_c, n, self.score_metric)
+            else:
+                score = mse
+            out.append((cand, score, b0, b1))
 
         pass2 = {"mae", "mape", "minimax", "lp", "max_rel"}
         if self.score_metric not in pass2:
@@ -3463,36 +3303,32 @@ class NSREngine:
         rmax = np.full(k_n, -np.inf)
         rmin = np.full(k_n, np.inf)
         hb = Heartbeat(f"nsr-exact-{self.score_metric}-pass2", interval_s=20.0)
-        params = [(b0, b1) for _, _, b0, b1 in out]
-        ranges = chunk_ranges(lo, hi, chunk_rows)
         for ci, (start, stop) in enumerate(ranges):
             arrays, y = store.gather(slice(start, stop))
             arrays = self._standardize_arrays(arrays, inplace=True)
             n_rows = stop - start
             y_finite = np.isfinite(y)
-            for k, toks in enumerate(token_lists):
+            for k in range(k_n):
                 if cnt[k] < 2:
                     continue
                 pred = predict(k, arrays, n_rows)
                 if pred is None:
                     continue
                 mask = y_finite & np.isfinite(pred)
-                if not int(mask.sum()):
+                if not mask.any():
                     continue
-                b0, b1 = params[k]
+                _, _, b0, b1 = out[k]
                 resid = np.asarray(y[mask], dtype=np.float64) - (
                     b0 + b1 * np.asarray(pred[mask], dtype=np.float64)
                 )
                 if self.score_metric == "mae":
                     metric_sum[k] += float(np.abs(resid).sum())
-                elif self.score_metric in {"minimax", "max_rel"}:
+                elif self.score_metric == "minimax":
                     rmax[k] = max(rmax[k], float(resid.max()))
                     rmin[k] = min(rmin[k], float(resid.min()))
-                    if self.score_metric == "max_rel":
-                        with np.errstate(over="ignore"):
-                            metric_sum[k] = max(
-                                metric_sum[k], float(np.abs(np.expm1(-resid)).max())
-                            )
+                elif self.score_metric == "max_rel":
+                    with np.errstate(over="ignore"):
+                        metric_sum[k] = max(metric_sum[k], float(np.abs(np.expm1(-resid)).max()))
                 elif self.score_metric == "lp":
                     a = np.abs(resid)
                     metric_sum[k] += float(np.sum(a ** self.metric_q))
@@ -3627,25 +3463,14 @@ class NSREngine:
         path keeps that quirk, which is why this runs on the compiled path
         only.
         """
-        rows = [r for r in exact if math.isfinite(r[1])]
-        maximize = self.score_metric in {"r2", "adjusted_r2"}
-
-        def key(r: tuple[_OOCExpr, float, float, float]) -> tuple[int, float]:
-            return (
-                self._wrapper_complexity(r[0], r[2], r[3]),
-                -r[1] if maximize else r[1],
-            )
-
-        keyed = [(key(r), r) for r in rows]
-        keep = []
-        for (c, sc), r in keyed:
-            dominated = any(
-                (c2 <= c and s2 <= sc and (c2 < c or s2 < sc))
-                for (c2, s2), _ in keyed
-            )
-            if not dominated:
-                keep.append(r)
-        return keep
+        maximize = self.score_metric in _MAXIMIZE_METRICS
+        return _nondominated(
+            [row for row in exact if math.isfinite(row[1])],
+            key=lambda row: (
+                self._wrapper_complexity(row[0], row[2], row[3]),
+                -row[1] if maximize else row[1],
+            ),
+        )
 
     def _convert(self, cand: _OOCExpr, b0: float, b1: float) -> tuple[str, Any] | None:
         return _to_sympy_affine(
@@ -3694,30 +3519,14 @@ class NSREngine:
             if compiled:
                 converted = converted_by_row[id(row)]
             else:
-                converted = _to_sympy_affine(
-                    list(cand.tokens),
-                    b0,
-                    b1,
-                    self._feat_mean,
-                    self._feat_std,
-                    feat_mode=self.scale_mode if self.standardize else None,
-                )
+                converted = self._convert(cand, b0, b1)
             if converted is None:
                 continue
             eq_str, sympy_expr = converted
-            complexity = cand.complexity
-            if self.count_affine_wrapper and self.affine_reward:
-                # Charge the affine wrapper b0 + b1*(.) the tree nodes a GP engine
-                # would spend on it: +1 for a non-unit slope, +1 for a non-zero
-                # intercept. Restores strict cross-engine complexity comparability.
-                if abs(b1 - 1.0) > 1e-9:
-                    complexity += 1
-                if abs(b0) > 1e-9:
-                    complexity += 1
             point = ParetoPoint(
                 equation=eq_str,
                 sympy_expr=sympy_expr,
-                complexity=complexity,
+                complexity=self._wrapper_complexity(cand, b0, b1),
                 mse=score_val,
                 score_metric=self.score_metric,
             )

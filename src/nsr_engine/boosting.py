@@ -30,6 +30,7 @@ import pandas as pd
 
 from nsr_engine._expr import eval_sympy_on, mse_of, require_sympy
 from nsr_engine.engine import (
+    _BOOST_MODES,
     _CUSTOM_METRICS,
     _DEFAULT_METRIC_Q,
     _q_kw,
@@ -60,7 +61,6 @@ def _residual_metric_ok(metric: str) -> bool:
         or metric in _EXTRA_RESIDUAL_METRICS
         or metric in _CUSTOM_METRICS
     )
-_BOOST_MODES = ("additive", "multiplicative", "log_multiplicative")
 
 # Rejected with an explanation rather than silently mixed into the gain rule.
 _UNSUPPORTED_RESIDUAL_METRICS = {

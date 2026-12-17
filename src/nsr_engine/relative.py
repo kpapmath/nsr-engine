@@ -42,6 +42,10 @@ def _count(stats, key):
     stats.extra[key] = stats.extra.get(key, 0) + 1
 
 
+_LP_ITERATIONS = 10_000
+_LP_SECONDS = 60.0
+
+
 def _step(r, jac, bounds, initial, stats):
     """Constraint generation with full-row separation and bounded fallback."""
     from scipy.optimize import linprog
@@ -58,6 +62,11 @@ def _step(r, jac, bounds, initial, stats):
         result = linprog(
             np.r_[np.zeros(m), 1.0], A_ub=matrix, b_ub=np.r_[-b, b],
             bounds=bounds + [(0, None)], method="highs",
+            # A badly scaled LP can make HiGHS iterate indefinitely. Normal LPs
+            # here take under 40 simplex iterations, so a deterministic cap
+            # marks the pathological ones as failures independent of machine
+            # speed. The wall-clock limit is only a far backstop.
+            options={"maxiter": _LP_ITERATIONS, "time_limit": _LP_SECONDS},
         )
         if not result.success or not np.isfinite(result.x).all():
             raise ValueError("LP failed")
@@ -101,6 +110,8 @@ def fit_relative(
 
     def evaluate(x):
         _count(stats, "evaluations")
+        _count(stats, "residual_evaluations")
+        _count(stats, "jacobian_evaluations")
         pair = program.evaluate_jac(arrays, x, n)
         if pair is None or not np.isfinite(x).all():
             raise ValueError("invalid parameters")
