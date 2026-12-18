@@ -70,7 +70,15 @@ def summarize(matrix: np.ndarray, y: np.ndarray, *, max_rows: int = 256,
         rows = np.sort(np.random.default_rng(seed).choice(len(y), max_rows, replace=False))
         matrix, y = matrix[rows], y[rows]
     n, d = matrix.shape
-    logy = np.log(y)
+    positive = bool((y > 0).all())
+    if positive:
+        logy = np.log(y)
+    else:
+        # Signed log scale for targets with negatives or zeros: asinh(y / s)
+        # is ~ sign(y) ln|y| for |y| >> s and linear near zero.
+        nonzero = np.abs(y[y != 0])
+        s = float(np.median(nonzero)) if nonzero.size else 1.0
+        logy = np.arcsinh(y / s)
     t_scale = np.std(logy)
     t = (logy - np.median(logy)) / t_scale if t_scale > 0 else np.zeros(n)
     z = np.empty_like(matrix)
@@ -101,8 +109,13 @@ def summarize(matrix: np.ndarray, y: np.ndarray, *, max_rows: int = 256,
         stats[j, k + 7] = max(pairs) if pairs else 0.0
         stats[j, k + 8] = float(np.mean(pairs)) if pairs else 0.0
         valid[j, k + 7] = valid[j, k + 8] = float(bool(pairs))
-    target = np.r_[np.quantile(t, QUANTILES), math.log(y.max() / y.min()) / 10,
-                   math.log10(np.median(y)) / 10, math.log10(n) / 5]
+    if positive:
+        ratio, middle = math.log(y.max() / y.min()), math.log10(np.median(y))
+    else:
+        nonzero = np.abs(y[y != 0])
+        ratio = math.log(nonzero.max() / nonzero.min()) if nonzero.size else 0.0
+        middle = math.log10(np.median(nonzero)) if nonzero.size else 0.0
+    target = np.r_[np.quantile(t, QUANTILES), ratio / 10, middle / 10, math.log10(n) / 5]
     as_tensor = lambda a: torch.tensor(np.nan_to_num(a), dtype=torch.float32)  # noqa: E731
     return Summary(as_tensor(z), as_tensor(t), as_tensor(stats), as_tensor(valid), as_tensor(target))
 

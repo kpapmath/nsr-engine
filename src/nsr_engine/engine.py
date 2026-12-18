@@ -464,6 +464,7 @@ def _metric_from_residuals(
     y: np.ndarray | None = None,
     n_params: int = 1,
     q: float = _DEFAULT_METRIC_Q,
+    objective: Any = None,
 ) -> float:
     resid = np.asarray(resid, dtype=np.float64)
     if metric == "mse":
@@ -485,14 +486,15 @@ def _metric_from_residuals(
         # Factor out the max so |r|**q cannot overflow for large q.
         return float(top * np.mean((a / top) ** q) ** (1.0 / q))
     if metric == "max_abs_relative":
-        from nsr_engine.relative import positive_targets
+        from nsr_engine.relative import RELATIVE
 
         if y is None:
             raise ValueError("max_abs_relative requires raw targets")
-        targets = positive_targets(y)
+        objective = objective or RELATIVE
+        targets = objective.checked(y)
         if targets.shape != resid.shape:
             raise ValueError("residual must have one value per target")
-        return float(np.max(np.abs(resid / targets)))
+        return float(np.max(np.abs(resid / objective.scale(targets))))
     if metric == "max_rel":
         # Max relative error of exp(pred) against exp(y), for a log-target fit.
         if resid.size == 0:
@@ -1579,6 +1581,14 @@ class NSREngine:
     unique_budget, max_attempts, train_policy, reward_epsilon:
         Optional limits on distinct prefixes and total samples, update switch
         and log reward offset for relative discovery. See docs/neural_discovery.md.
+    error_mode, error_floor:
+        Objective of ``score_metric="max_abs_relative"`` (new in 0.13.0):
+        the minimized error is ``max_i |ŷ_i - y_i| / d_i``. ``"relative"``
+        (default): ``d = |y|``, the 0.12 relative error, now for nonzero
+        targets of either sign. ``"stabilized"``: ``d = max(|y|, error_floor)``
+        (``error_floor > 0`` in target units, required), finite for targets
+        containing zeros. ``"absolute"``: ``d = 1``. Constant fitting, policy
+        rewards, the front's scores and every separation fit use it.
     neural_config:
         New in 0.12.0. A :class:`nsr_engine.neural_config.NeuralDiscoveryConfig`
         (or its dict form) enabling the candidate recorder, progressive
@@ -1666,6 +1676,8 @@ class NSREngine:
         train_policy: bool = True,
         reward_epsilon: float = 1e-12,
         neural_config: Any = None,
+        error_mode: str = "relative",
+        error_floor: float | None = None,
     ) -> None:
         if not 0.0 < ewma_alpha <= 1.0:
             raise ValueError(f"ewma_alpha must be in (0, 1] (got {ewma_alpha})")
@@ -1887,6 +1899,13 @@ class NSREngine:
         from nsr_engine.neural_config import as_config
 
         self.neural_config = as_config(neural_config)
+        from nsr_engine.relative import Objective
+
+        Objective(error_mode, error_floor)  # validates
+        self.error_mode = error_mode
+        self.error_floor = None if error_floor is None else float(error_floor)
+        if score_metric != "max_abs_relative" and (error_mode != "relative" or error_floor is not None):
+            raise ValueError("error_mode and error_floor require score_metric='max_abs_relative'")
         if score_metric == "max_abs_relative":
             from nsr_engine.discovery import configure
 

@@ -80,8 +80,18 @@ def profile(arrays: Mapping[str, np.ndarray], y: np.ndarray) -> dict:
         )
     return dict(features=features, target=dict(
         min=float(y.min()), max=float(y.max()), median=float(np.median(y)),
-        scale=robust_scale(y), log_ratio=float(np.log(y.max() / y.min())),
+        scale=robust_scale(y), log_ratio=_log_ratio(y),
+        **({} if (y > 0).all() else dict(negative_fraction=float(np.mean(y < 0)),
+                                         zero_fraction=float(np.mean(y == 0)))),
     ))
+
+
+def _log_ratio(y: np.ndarray) -> float | None:
+    """ln(max/min) of positive targets; of the nonzero magnitudes otherwise."""
+    if (y > 0).all():
+        return float(np.log(y.max() / y.min()))
+    magnitude = np.abs(y[y != 0])
+    return float(np.log(magnitude.max() / magnitude.min())) if magnitude.size else None
 
 
 def power_of_two(value: float) -> float:

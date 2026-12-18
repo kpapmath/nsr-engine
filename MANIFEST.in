@@ -9,3 +9,8 @@ include docs/arm3_preregistration.md docs/arm3_preregistration.sha256 examples/a
 include docs/arm3_*.json docs/arm3_wave_stress_seeds101-116.log
 include docs/arm3_wall_preregistration.md docs/arm3_wall_preregistration.sha256 examples/arm3_wall_analysis.py
 include docs/arm3wall_*.json docs/arm3wall_wave_random_seeds201-206.log
+include docs/separable_discovery.md docs/separable_preregistration.md docs/separable_preregistration.sha256
+include docs/separable_runs/*.jsonl docs/separable_runs/*.json docs/separable_runs/*.txt
+include docs/separable_pilot/*.jsonl docs/signed_runs/*.jsonl
+include examples/separable_*.py examples/signed_targets_benchmark.py
+include tests/data/guided_012_golden.json tests/data/make_guided_012_golden.py

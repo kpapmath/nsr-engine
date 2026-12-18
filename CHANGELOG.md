@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.13.0
+
+### Added
+
+- Learned separable decomposition: an opt-in `separation` section of
+  `NeuralDiscoveryConfig` (`SeparationConfig`, off by default). See
+  [docs/separable_discovery.md](docs/separable_discovery.md).
+  - LOG_ROOT: the hierarchical controller may model `ln y` at the root
+    (exported as `exp(child)`). The child is fitted to `ln y` by absolute
+    minimax, and candidates are always scored on `y`.
+  - SEPARATE, with learned rank, grouping and budget heads: a slot becomes
+    `C0 + sum_r C_r prod_g child_{r,g}`, and each child is masked to the
+    variables of its group.
+  - Child targets come from masked CP-ALS of the slot target. The fitted
+    children are span-constrained when the remaining factors are re-solved
+    (sequential replacement).
+  - The joint relative minimax fit is warm-started from the children's
+    constants. The outer offset and scales get an exact LP (variable
+    projection) start under a log root.
+  - Every new decision, mask and head input is in the stored trace, so
+    replay, `subset` and `merge` stay exact.
+- `nsr_engine.separable`, the training-only Stage-1 analysis:
+  - grid detection with coverage and duplicate-noise reports;
+  - a K-fold-smoothed thin-plate RBF surrogate for scattered rows, used for
+    child targets only;
+  - masked CP-ALS with EM imputation, line search, seeded starts, Lawson
+    minimax reweighting and span constraints, solved by normal equations;
+  - a canonical gauge.
+
+  The report is in `discovery_stats_["separability"]`.
+- Separation work is counted as `separation_evaluations` and enters solver
+  work and compute matching. `provenance["sampled"]` records the separation
+  decisions behind a structure.
+- `fit` raises a clear configuration error when SEPARATE cannot reach a full
+  tree: `max_len < 0.8 max_nodes` or a free-constant cap below
+  `0.35 max_nodes`.
+- `examples/separable_discovery.py`.
+- The pre-registered five-arm benchmark: `examples/separable_arms.py`, with
+  isolated generators in `examples/separable_generators.py` and the analysis
+  in `examples/separable_analysis.py`.
+
+- Targets of any sign for `score_metric="max_abs_relative"`, through new
+  engine parameters `error_mode` (`"relative"` by default, `"stabilized"`,
+  `"absolute"`) and `error_floor`.
+  - The relative objective now accepts nonzero targets of either sign, with
+    `E = max|ŷ/y − 1|`.
+  - Targets containing zeros need `"stabilized"`
+    (`d = max(|y|, error_floor)`) or `"absolute"`.
+  - Constant fitting, progressive problems, rewards, export scores, recorder
+    replay and every separation fit use the selected objective. For
+    positive relative targets the residuals are bitwise unchanged.
+  - LOG_ROOT is offered only for one-signed targets: `exp(child)` on
+    `ln y`, or `-exp(child)` on `ln(−y)`. It is masked for mixed signs and
+    zeros.
+  - Targets without a common sign are decomposed directly in `y`.
+  - A separation of the root `y` tensor weights CP-ALS cells by the
+    objective's denominators. `cp_als` has a new `scale` argument for this.
+  - `tests/test_signed_targets.py` covers these cases, and
+    `examples/signed_targets_benchmark.py` is an exploratory benchmark on
+    positive, negative, mixed-sign and zero-containing targets.
+
+### Changed
+
+- Negative targets are accepted under `max_abs_relative` instead of
+  raising. Zeros and nonfinite targets still raise, with a message naming
+  `error_mode`.
+- Direct separation of `y`, without LOG, now minimizes the objective's
+  weighted error instead of the unweighted absolute error. This changes
+  the separation code after the pre-registered run started. The registered
+  benchmark uses the code hashed before this change.
+- Nothing else changes when `separation` is off. The sampler reproduces 0.12.0 token for
+  token, which a golden fixture tests. A default separation section is left
+  out of `NeuralDiscoveryConfig.to_dict()`, so 0.12 config fingerprints are
+  unchanged.
+
 ## 0.12.0
 
 ### Added

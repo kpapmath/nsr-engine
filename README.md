@@ -321,6 +321,17 @@ numerical decomposition, each switched on through `neural_config`. See
 [examples/neural_upgrade.py](examples/neural_upgrade.py) and the
 [seven-arm benchmark](examples/neural_arms.py).
 
+The opt-in `separation` section ([docs](docs/separable_discovery.md)) lets the
+hierarchical controller model `ln y` at the root and split a slot into a
+low-rank sum of products of children restricted to groups of variables, with
+child targets from a training-only CP decomposition. See
+[examples/separable_discovery.py](examples/separable_discovery.py).
+
+`max_abs_relative` accepts nonzero targets of either sign. For targets with
+zeros, pass `error_mode="stabilized"` with an `error_floor`, or
+`error_mode="absolute"`
+([targets of any sign](docs/separable_discovery.md#targets-of-any-sign)).
+
 ### Worst-case metrics
 
 `score_metric` also accepts `"minimax"` (max |residual|), `"lp"` (the

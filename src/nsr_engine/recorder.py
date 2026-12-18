@@ -93,10 +93,12 @@ def replay(records: Iterable[Mapping[str, Any]], X, y, *, header: Mapping[str, A
     recomputed losses.
     """
     from nsr_engine._structure import data_fingerprint
-    from nsr_engine.relative import positive_targets
+    from nsr_engine.relative import Objective
 
     matrix = np.asarray(X, dtype=np.float64)
-    y = positive_targets(y)
+    objective = Objective(**header.get("objective", {}))
+    y = objective.checked(y)
+    d = objective.scale(y)
     if data_fingerprint(matrix, y) != header.get("data_fingerprint"):
         raise ValueError("data fingerprint does not match the recording")
     features = list(header["features"])
@@ -111,7 +113,8 @@ def replay(records: Iterable[Mapping[str, Any]], X, y, *, header: Mapping[str, A
         program = compile_prefix(record["prefix"], features=features, pow_domain=pow_domain)
         with np.errstate(all="ignore"):
             pred = program.evaluate(arrays, np.asarray(theta, dtype=np.float64), len(y))
-            loss = float(np.max(np.abs(pred / y - 1))) if pred is not None else float("inf")
+            loss = (float(np.max(np.abs(pred / d - y / d))) if pred is not None
+                    else float("inf"))
         out.append(dict(prefix=record["prefix"], stage=record.get("stage"),
                         recorded=record.get("loss"), replayed=loss))
     return out

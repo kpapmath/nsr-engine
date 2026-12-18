@@ -20,7 +20,8 @@ import numpy as np
 import torch
 
 from nsr_engine._expr import eval_sympy_on, require_sympy
-from nsr_engine._guided_policy import Environment, GuidedPolicy, merge, subset
+from nsr_engine._guided_policy import (Environment, GuidedPolicy, SeparationEnv, log_root_length, merge,
+                                       subset)
 from nsr_engine._structure import data_fingerprint, fingerprint, power_of_two, profile, robust_scale
 from nsr_engine.discovery import _archive, check_literals, node_count
 from nsr_engine.domain import INVALID, analyze
@@ -28,12 +29,12 @@ from nsr_engine.engine import _time_budget
 from nsr_engine.freeconst import fit_theta
 from nsr_engine.pareto import ParetoFront, ParetoPoint
 from nsr_engine.progressive import FitState, Problem, advance, scaled_starts, screen
-from nsr_engine.relative import signed_relative
+from nsr_engine.relative import objective_of, signed_relative
 
 _ERRORS = (ValueError, ArithmeticError, TimeoutError, RecursionError, TypeError)
 _WORK_KEYS = ("iterations", "residual_evaluations", "jacobian_evaluations", "lp_calls",
               "evaluations", "ls_calls", "solver_failures", "invalid_starts",
-              "decomposition_evaluations", "deadline_exits")
+              "decomposition_evaluations", "deadline_exits", "separation_evaluations")
 
 
 @dataclass
@@ -47,6 +48,7 @@ class Entry:
     reason: str | None = None
     stage: int = -1
     report: dict = field(default_factory=dict)
+    sampled: dict | None = None      # separation decisions behind this structure
 
 
 class Context:
@@ -55,6 +57,11 @@ class Context:
     def __init__(self, engine, config, X_raw, matrix, y, features):
         self.engine, self.config = engine, config
         self.arity = _arity_map(engine)
+        if config.separation.enabled:
+            # Fixed nodes of LOG and SEPARATE, which need not be in the grammar.
+            for op, k in (("+", 2), ("*", 2), ("exp", 1), ("neg", 1)):
+                self.arity.setdefault(op, k)
+        self.separation: SeparationEnv | None = None
         self.X_raw, self.y_raw = X_raw, y
         self.features = features
         self.raw_arrays = dict(zip(features, matrix.T))
@@ -62,9 +69,16 @@ class Context:
         self.y_scale = 1.0
         if config.domain.enabled and config.domain.normalize:
             self.x_scale = {k: power_of_two(robust_scale(v)) for k, v in self.raw_arrays.items()}
-            self.y_scale = power_of_two(float(np.median(y)))
+            # |y| for signed targets; identical to median(y) when y > 0.
+            self.y_scale = power_of_two(float(np.median(np.abs(y))))
         self.arrays = {k: v / self.x_scale[k] for k, v in self.raw_arrays.items()}
         self.y = y / self.y_scale
+        # The objective in raw units (export) and in the scaled units of the
+        # fits; power-of-two scaling keeps the two exactly consistent.
+        self.objective_raw = objective_of(engine)
+        self.objective = self.objective_raw.rescaled(self.y_scale)
+        # +1: all targets positive, -1: all negative, 0: mixed signs or zeros.
+        self.sign = 1 if (y > 0).all() else (-1 if (y < 0).all() else 0)
         self.n = len(y)
         self.stats = engine.const_fit_stats_
         self.data_fp = data_fingerprint(matrix, y)
@@ -77,10 +91,21 @@ class Context:
                          if p.enabled and p.max_wall_seconds is not None else None)
         self.recorder = None
 
+    def separation_work(self) -> float:
+        """Separation numerics in row-evaluation units: ALS cells and child points / rows."""
+        if self.separation is None:
+            return 0
+        c = self.separation.counter
+        return (c.get("als_cells", 0) + c.get("child_points", 0)) / self.n
+
     def work(self) -> int:
         extra = self.stats.extra
-        return (extra.get("residual_evaluations", 0) + extra.get("jacobian_evaluations", 0)
+        work = (extra.get("residual_evaluations", 0) + extra.get("jacobian_evaluations", 0)
                 + extra.get("decomposition_evaluations", 0))
+        if self.separation is not None:
+            extra["separation_evaluations"] = int(round(self.separation_work()))
+            work += extra["separation_evaluations"]
+        return work
 
     def out_of_budget(self) -> bool:
         p = self.config.progressive
@@ -115,7 +140,7 @@ class Context:
         if pred is None:
             raise ValueError("invalid_domain")
         pred = np.broadcast_to(pred, (self.n,)) * self.y_scale
-        residual = signed_relative(pred, self.y_raw)
+        residual = signed_relative(pred, self.y_raw, self.objective_raw)
 
         def leaf(name):
             symbol = sp.Symbol(name)
@@ -137,7 +162,7 @@ class Context:
             exported = eval_sympy_on(restored, self.X_raw)
             if exported is None:
                 raise ValueError("export_domain")
-            errors = signed_relative(exported, self.y_raw)
+            errors = signed_relative(exported, self.y_raw, self.objective_raw)
             if (not np.allclose(pred, exported, rtol=1e-10, atol=0)
                     or not np.allclose(residual, errors, rtol=1e-10, atol=1e-12)):
                 raise ValueError("serialization_parity")
@@ -155,6 +180,7 @@ class Context:
                             trained=engine.train_policy, solver=engine.constant_fit,
                             prefix=entry.key, attempt=entry.attempt, stage=stage,
                             fingerprint=entry.fingerprint,
+                            **({} if entry.sampled is None else dict(sampled=entry.sampled)),
                             iterations=None if entry.state is None else entry.state.iterations,
                             origin=None if entry.state is None else entry.state.origin,
                             x_scale=None if self.y_scale == 1.0 and set(self.x_scale.values()) == {1.0}
@@ -162,7 +188,7 @@ class Context:
         )
 
 
-def _starts(ctx: Context, key, program, hint):
+def _starts(ctx: Context, key, program, hint, linear=None):
     engine = ctx.engine
     m = program.n_params
     starts = engine._starts(key, m) + [np.full(m, c) for c in engine.const_screen_starts]
@@ -178,10 +204,60 @@ def _starts(ctx: Context, key, program, hint):
                 start[slot] = value
         starts.append(start)
         labels.append("decomposition")
+        if linear:
+            projected = _project_linear(ctx, key, start, linear)
+            if projected is not None:
+                starts.append(projected)
+                labels.append("separation_vp")
     return starts, labels
 
 
-def evaluate_new(ctx: Context, entry: Entry, hint=None) -> None:
+def _project_linear(ctx: Context, key, theta, linear):
+    """Variable projection: solve the parameters linear in ``ln y`` by one LP.
+
+    Under a log root the exported value is ``exp(L)`` (``-exp(L)`` for
+    negative targets) and ``L`` is affine in
+    the outer offset and scales of a separation (``linear``). Their minimax
+    values for fixed inner constants follow from one LP on ``ln y``.
+    """
+    from nsr_engine.freeconst import compile_prefix
+    from nsr_engine.separable import minimax_linear
+
+    root = log_root_length(key, ctx.sign)
+    if not root or ctx.sign == 0:
+        return None
+    program = compile_prefix(key[root:], features=list(ctx.arrays), pow_domain=ctx.engine.pow_domain)
+    if program is None or max(linear) >= program.n_params:
+        return None
+    theta = np.asarray(theta, dtype=np.float64).copy()
+
+    def value(t):
+        with np.errstate(all="ignore"):
+            out = program.evaluate(ctx.arrays, t, ctx.n)
+        return None if out is None else np.broadcast_to(out, (ctx.n,)).astype(np.float64)
+
+    zero = theta.copy()
+    zero[linear] = 0.0
+    base = value(zero)
+    if base is None or not np.isfinite(base).all():
+        return None
+    columns = []
+    for slot in linear:
+        unit = zero.copy()
+        unit[slot] = 1.0
+        out = value(unit)
+        if out is None or not np.isfinite(out).all():
+            return None
+        columns.append(out - base)
+    # ln y for positive targets, ln(-y) under the negated root -exp(L).
+    coef = minimax_linear(np.column_stack(columns), np.log(ctx.sign * ctx.y) - base)
+    if coef is None:
+        return None
+    theta[linear] = coef
+    return theta
+
+
+def evaluate_new(ctx: Context, entry: Entry, hint=None, linear=None) -> None:
     """Compile, check, screen-fit and export one new structure."""
     engine, config = ctx.engine, ctx.config
     if ctx.recorder is not None:
@@ -201,14 +277,15 @@ def evaluate_new(ctx: Context, entry: Entry, hint=None) -> None:
                 ctx.rejections["prefit"]["domain_invalid"] += 1
                 raise _Rejected("domain_invalid")
         if m:
-            starts, labels = _starts(ctx, entry.key, program, hint)
+            starts, labels = _starts(ctx, entry.key, program, hint, linear)
             ctx.stats.n_fits += 1
             fit_start = time.perf_counter()
             try:
                 if config.progressive.enabled:
                     p = config.progressive
                     problem = Problem(program, ctx.arrays, ctx.y, stats=ctx.stats,
-                                      active_rows=engine.const_fit_rows, seed=engine.random_state)
+                                      active_rows=engine.const_fit_rows, seed=engine.random_state,
+                                      objective=ctx.objective)
                     entry.state, entry.report = screen(
                         problem, starts, iterations=p.screen_iterations, multistart=p.multistart,
                         ls_nfev=p.least_squares_nfev if p.least_squares_init else 0,
@@ -223,7 +300,7 @@ def evaluate_new(ctx: Context, entry: Entry, hint=None) -> None:
                         objective=engine.score_metric, optimizer=engine.const_optimizer,
                         constant_fit=engine.constant_fit, max_nfev=engine.const_fit_max_nfev,
                         n_solve=2, active_rows=engine.const_fit_rows, seed=engine.random_state,
-                        stats=ctx.stats)
+                        stats=ctx.stats, relative_objective=ctx.objective)
                     entry.state = FitState(np.asarray(theta, dtype=np.float64), loss, origin="screen")
             except ValueError as exc:
                 ctx.rejections["fit"]["no_finite_start" if "starting point" in str(exc)
@@ -272,7 +349,8 @@ def promote(ctx: Context, entries: list[Entry], iterations: int, stage: int) -> 
         if ctx.recorder is not None:
             before = ctx.stats.extra.copy()
         problem = Problem(entry.program, ctx.arrays, ctx.y, stats=ctx.stats,
-                          active_rows=ctx.engine.const_fit_rows, seed=ctx.engine.random_state)
+                          active_rows=ctx.engine.const_fit_rows, seed=ctx.engine.random_state,
+                          objective=ctx.objective)
         new = advance(problem, entry.state, iterations, ctx.deadline)
         ctx.stats.seconds += time.perf_counter() - t0
         if new.loss < entry.state.loss:
@@ -428,7 +506,8 @@ def build_policy(engine, config, lib, features, matrix, y, seed):
             lib, engine.embed_dim, engine.hidden_dim, engine.discovery_mode == "hierarchical",
             context_width=c.width if c.enabled else None, n_features=len(features),
             feature_tokens=c.feature_tokens, decomposition=k if k.enabled else None,
-            binary_ops=engine.binary_ops)
+            binary_ops=engine.binary_ops,
+            separation=config.separation if config.separation.enabled else None)
     if c.enabled:
         policy.summary = summarize(matrix, y, max_rows=c.max_rows, seed=engine.random_state)
         if c.pretrained:
@@ -463,13 +542,30 @@ def discover_guided(engine, X, y, config):
         if const and len(const) < len(features):
             forbidden = [lib.vocab[i] in const for i in range(v_out)]
     fit_matrix = None
-    if config.context.enabled or config.decomposition.enabled:
+    sep = config.separation
+    targeted = config.decomposition.enabled or sep.enabled
+    if config.context.enabled or targeted:
         fit_matrix = np.column_stack([ctx.arrays[k] for k in features])
-    z = None
-    if config.decomposition.enabled:
+    z = med = scale = None
+    if targeted:
         med = np.median(fit_matrix, 0)
         scale = np.array([robust_scale(c) for c in fit_matrix.T])
         z = np.arcsinh((fit_matrix - med) / scale)
+    if sep.enabled and not sep.separate:
+        # LOG_ROOT alone needs no tensors: no analysis, no separation work.
+        ctx.separation = SeparationEnv(sep, None, features, seed=engine.random_state,
+                                       log_sign=ctx.sign)
+    elif sep.enabled:
+        from nsr_engine.separable import analyze as separability
+
+        t_sep = time.perf_counter()
+        active = [k for k in features if np.ptp(ctx.arrays[k]) > 0]
+        analysis = separability(ctx.arrays, ctx.y, active, sep, seed=engine.random_state,
+                                objective=ctx.objective)
+        analysis.report["seconds"] = time.perf_counter() - t_sep
+        ctx.separation = SeparationEnv(sep, analysis if analysis.y_tensor is not None else None,
+                                       features, seed=engine.random_state, log_sign=ctx.sign)
+        ctx.separation.counter["als_cells"] = analysis.report.get("work", {}).get("als_cells", 0)
     cache: dict[tuple, Entry] = {}
     seen_fp: Counter = Counter()
     history, attempts = [], 0
@@ -478,6 +574,8 @@ def discover_guided(engine, X, y, config):
     rng = np.random.default_rng(engine.random_state)
     operators = set(engine.binary_ops) | set(engine.unary_ops)
     engine.discovery_stats_ = dict(history=history, invalid=Counter())
+    if ctx.separation is not None and sep.separate:
+        engine.discovery_stats_["separability"] = analysis.report
     restarts = e.restarts if e.enabled else 1
     iteration = 0
     stop = False
@@ -507,8 +605,9 @@ def discover_guided(engine, X, y, config):
             env = Environment(ctx.arrays, ctx.n, ctx.arity, engine.pow_domain,
                               domain_masks=d.enabled and d.generation_masks,
                               feature_forbidden=forbidden,
-                              y=ctx.y if config.decomposition.enabled else None, z=z,
-                              decomposition=config.decomposition, stats=stats)
+                              y=ctx.y if targeted else None, z=z,
+                              decomposition=config.decomposition, stats=stats,
+                              separation=ctx.separation, z_center=med, z_scale=scale)
             if e.enabled and e.curriculum:
                 progress = local / max(1, iterations_here - 1)
                 depth = round(e.curriculum_start_depth
@@ -530,7 +629,17 @@ def discover_guided(engine, X, y, config):
                 if key not in cache:
                     entry = Entry(key, fingerprint(key, ctx.arity), attempts)
                     cache[key] = entry
-                    evaluate_new(ctx, entry, env.infos[i].theta_hints if env.infos else None)
+                    info = env.infos[i] if env.infos else None
+                    if info is not None and (info.log_root or info.separations):
+                        entry.sampled = dict(
+                            log_root=info.log_root,
+                            **({} if info.log_sign == 1 else dict(log_sign=info.log_sign)),
+                            separations=[dict(rank=x.rank, grouping=[list(g) for g in x.grouping])
+                                         for x in info.separations],
+                            child_losses=[float(v) for v in info.child_losses],
+                            log_child_loss=info.log_child_loss)
+                    evaluate_new(ctx, entry, info.theta_hints if info is not None else None,
+                                 info.linear_slots if info is not None else None)
                     if entry.reason is not None:
                         engine.discovery_stats_["invalid"][entry.reason] += 1
                     fresh.append(entry)
@@ -541,9 +650,9 @@ def discover_guided(engine, X, y, config):
                 chosen = choose(valid, _stage_count(len(valid), p.stage_fractions[0], p.stage_min[0])
                                 if valid else 0, config, rng)
                 promote(ctx, chosen, p.stage_iterations[0], 1)
-            rewards, base_rewards, novelty = [], [], []
+            rewards, base_rewards, novelty, aux_rewards = [], [], [], []
             previous_structures = len(seen_fp)
-            for key, fp in zip(trace.tokens, fps):
+            for i, (key, fp) in enumerate(zip(trace.tokens, fps)):
                 entry = cache[key]
                 seen_fp[fp] += 1
                 if entry.point is None:
@@ -555,7 +664,14 @@ def discover_guided(engine, X, y, config):
                 bonus = min(e.novelty_cap, 1 / math.sqrt(seen_fp[fp])) if e.enabled else 0.0
                 base_rewards.append(base)
                 novelty.append(bonus)
-                rewards.append(base + (e.novelty_weight * bonus if e.enabled else 0.0))
+                aux = 0.0
+                if sep.enabled and sep.aux_reward_weight > 0 and env.infos:
+                    losses = [v for v in env.infos[i].child_losses if math.isfinite(v)]
+                    if losses:
+                        # Training signal only; never part of final scoring.
+                        aux = sep.aux_reward_weight * -math.log(engine.reward_epsilon + float(np.mean(losses)))
+                        aux_rewards.append(aux)
+                rewards.append(base + (e.novelty_weight * bonus if e.enabled else 0.0) + aux)
             replay_trace = None
             if e.enabled and buffer.size and e.replay_batch:
                 replay_trace = buffer.sample(e.replay_batch, rng)
@@ -570,7 +686,7 @@ def discover_guided(engine, X, y, config):
             # Diversity and collapse diagnostics.
             n = len(trace.tokens)
             new_structures = len(seen_fp) - previous_structures
-            controller = [dd for dd in trace.decisions if dd.controller]
+            controller = [dd for dd in trace.decisions if dd.controller and not getattr(dd, "head", 0)]
             ctrl_actions = torch.cat([dd.action for dd in controller]) if controller else torch.zeros(0)
             sizes = [len(t) for t in trace.tokens]
             metrics.update(
@@ -583,8 +699,9 @@ def discover_guided(engine, X, y, config):
                 operator_entropy_bits=_entropy_bits(trace.tokens, operators),
                 delegation_frequency=float((ctrl_actions == policy.defer).float().mean())
                 if len(ctrl_actions) else 0.0,
-                decomposition_frequency=float((ctrl_actions > policy.defer).float().mean())
-                if len(ctrl_actions) else 0.0,
+                decomposition_frequency=float(((ctrl_actions > policy.defer)
+                                               & (ctrl_actions <= policy.defer + len(policy.decomp_actions)))
+                                              .float().mean()) if len(ctrl_actions) else 0.0,
                 size_mean=float(np.mean(sizes)), size_max=int(max(sizes)),
                 size_quartiles=[float(q) for q in np.quantile(sizes, [.25, .5, .75])],
                 entropy_weight=entropy_weight, novelty_mean=float(np.mean(novelty)),
@@ -592,6 +709,17 @@ def discover_guided(engine, X, y, config):
                 seconds=time.perf_counter() - ctx.started,
                 invalid=dict(engine.discovery_stats_["invalid"]),
             )
+            if sep.enabled:
+                infos = env.infos or []
+                metrics.update(
+                    log_root_rate=float(np.mean([x.log_root for x in infos])) if infos else 0.0,
+                    separation_rate=float(np.mean([bool(x.separations) for x in infos])) if infos else 0.0,
+                    separation_ranks=dict(Counter(str(s.rank) for x in infos for s in x.separations)),
+                    separation_groups=dict(Counter(str(len(s.grouping)) for x in infos
+                                                   for s in x.separations)),
+                    aux_reward_mean=float(np.mean(aux_rewards)) if aux_rewards else 0.0,
+                    separation_work=ctx.separation_work(),
+                )
             if e.enabled and e.adaptive_entropy:
                 rolling.append(metrics["new_structure_rate"])
                 mean = float(np.mean(rolling))
@@ -666,7 +794,7 @@ def _baseline_refine(ctx: Context, cache, points):
                 objective=engine.score_metric, optimizer=engine.const_optimizer,
                 constant_fit=engine.constant_fit, max_nfev=engine.refine_max_nfev,
                 n_solve=None, active_rows=engine.const_fit_rows, seed=engine.random_state,
-                stats=ctx.stats)
+                stats=ctx.stats, relative_objective=ctx.objective)
             refit = Entry(entry.key, entry.fingerprint, entry.attempt, entry.program,
                           FitState(np.asarray(theta), 0.0, origin="refine"))
             improved = ctx.point(refit, "full")

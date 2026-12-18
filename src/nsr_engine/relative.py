@@ -2,9 +2,91 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+
 import numpy as np
 
 from nsr_engine.freeconst import FitStats, Program
+
+ERROR_MODES = ("relative", "stabilized", "absolute")
+
+
+@dataclass(frozen=True)
+class Objective:
+    """Per-row error ``(prediction - y) / d`` whose maximum magnitude is minimized.
+
+    ``mode="relative"`` (the default and the 0.11/0.12 objective):
+    ``d = |y|``, so the error is ``|ŷ/y - 1|`` for targets of either sign.
+    It needs nonzero targets.
+    ``mode="stabilized"``: ``d = max(|y|, floor)``, a relative error that
+    stays finite at and near zero. ``mode="absolute"``: ``d = unit``, the
+    plain maximum absolute error (``unit`` is 1 in raw units).
+
+    The denominators are a function of each target alone, so any subset of
+    rows has the subset's denominators, and rescaling the targets by ``s``
+    rescales ``floor`` and ``unit`` by ``s`` (:meth:`rescaled`). For positive
+    targets under ``"relative"`` the residual is computed as
+    ``ŷ/|y| - y/|y|``, which is bitwise ``ŷ/y - 1.0``.
+    """
+
+    mode: str = "relative"
+    floor: float | None = None
+    unit: float = 1.0
+
+    def __post_init__(self):
+        if self.mode not in ERROR_MODES:
+            raise ValueError(f"error_mode must be one of {ERROR_MODES}")
+        if self.mode == "stabilized":
+            if self.floor is None or not (self.floor > 0 and math.isfinite(self.floor)):
+                raise ValueError("error_mode='stabilized' needs a finite error_floor > 0")
+        elif self.floor is not None:
+            raise ValueError("error_floor applies only to error_mode='stabilized'")
+        if not (self.unit > 0 and math.isfinite(self.unit)):
+            raise ValueError("objective unit must be finite and positive")
+
+    @property
+    def legacy(self) -> bool:
+        return self.mode == "relative"
+
+    def checked(self, y) -> np.ndarray:
+        y = np.asarray(y, dtype=np.float64)
+        if y.ndim != 1 or not y.size or not np.isfinite(y).all():
+            raise ValueError("max_abs_relative requires a nonempty vector of finite targets")
+        if self.mode == "relative" and not np.all(y != 0):
+            raise ValueError("max_abs_relative with error_mode='relative' requires nonzero targets; "
+                             "use error_mode='stabilized' or 'absolute' for targets with zeros")
+        return y
+
+    def scale(self, y: np.ndarray) -> np.ndarray:
+        """Denominators ``d`` of the targets ``y`` (already checked)."""
+        if self.mode == "relative":
+            return np.abs(y)
+        if self.mode == "stabilized":
+            return np.maximum(np.abs(y), self.floor)
+        return np.full(y.shape, self.unit)
+
+    def rescaled(self, s: float) -> "Objective":
+        """The same objective for targets divided by ``s``."""
+        if self.mode == "relative" or s == 1.0:
+            return self
+        return Objective(self.mode, None if self.floor is None else self.floor / s, self.unit / s)
+
+    def to_dict(self) -> dict:
+        out = dict(mode=self.mode)
+        if self.floor is not None:
+            out["floor"] = self.floor
+        if self.mode == "absolute":
+            out["unit"] = self.unit
+        return out
+
+
+RELATIVE = Objective()
+
+
+def objective_of(engine) -> Objective:
+    """The engine's objective (``error_mode`` and ``error_floor``; relative if absent)."""
+    return Objective(getattr(engine, "error_mode", "relative"), getattr(engine, "error_floor", None))
 
 
 def positive_targets(y):
@@ -14,14 +96,23 @@ def positive_targets(y):
     return y
 
 
-def signed_relative(prediction, y):
-    """Signed errors in fractions. Reject the entire vector on a bad row."""
-    y = positive_targets(y)
+def checked_targets(y, objective: Objective | None = None) -> np.ndarray:
+    return (objective or RELATIVE).checked(y)
+
+
+def signed_relative(prediction, y, objective: Objective | None = None):
+    """Signed errors ``(ŷ - y) / d`` (fractions under ``"relative"``).
+
+    Rejects the entire vector on a bad row.
+    """
+    objective = objective or RELATIVE
+    y = objective.checked(y)
     p = np.asarray(prediction, dtype=np.float64)
     if p.shape != y.shape:
         raise ValueError("prediction must have one value per target")
+    d = objective.scale(y)
     with np.errstate(all="ignore"):
-        residual = p / y - 1.0
+        residual = p / d - y / d
     if not np.isfinite(residual).all():
         raise ValueError("nonfinite relative residual")
     return residual
@@ -83,7 +174,7 @@ def _step(r, jac, bounds, initial, stats):
 
 def fit_relative(
     program: Program, arrays, y, *, starts, max_nfev, method="relative_slp",
-    optimizer=None, n_solve=None, active_rows=None, seed=0, stats=None,
+    optimizer=None, n_solve=None, active_rows=None, seed=0, stats=None, objective=None,
 ):
     """Return theta, worst absolute relative error and exact early-exit flag.
 
@@ -91,7 +182,9 @@ def fit_relative(
     including that screen. The LS control fits raw residuals. Only its solved
     endpoints compete, using the same relative score as the SLP endpoints.
     """
-    y = positive_targets(y)
+    objective = objective or RELATIVE
+    y = objective.checked(y)
+    d = objective.scale(y)
     arrays = {k: np.asarray(v, dtype=np.float64) for k, v in arrays.items()}
     if method not in ("relative_slp", "least_squares", "custom"):
         raise ValueError("unknown relative constant solver")
@@ -116,11 +209,11 @@ def fit_relative(
         if pair is None or not np.isfinite(x).all():
             raise ValueError("invalid parameters")
         pred, jac = pair
-        residual = signed_relative(pred, y)
+        residual = signed_relative(pred, y, objective)
         if method == "least_squares":
             values = pred - y
         else:
-            values, jac = residual, jac / y[:, None]
+            values, jac = residual, jac / d[:, None]
         if not np.isfinite(jac).all() or not np.isfinite(values).all():
             raise ValueError("invalid Jacobian or residual")
         return float(np.abs(residual).max()), values, jac

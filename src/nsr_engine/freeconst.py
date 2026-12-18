@@ -606,6 +606,7 @@ def fit_theta(
     active_rows: int | None = None,
     seed: int = 0,
     stats: FitStats | None = None,
+    relative_objective=None,
 ) -> tuple[np.ndarray, float, bool]:
     """Fit ``theta`` by Levenberg-Marquardt on the variable-projected residual.
 
@@ -632,6 +633,8 @@ def fit_theta(
     is MSE. With objective="max_abs_relative" and affine=False, screening,
     start selection and early exit all use the raw all-row relative loss.
     Custom optimizers then receive signed relative residuals and Jacobians.
+    ``relative_objective`` (a :class:`nsr_engine.relative.Objective`) selects
+    the per-row denominators; ``None`` is the relative error.
     """
     if objective == "max_abs_relative":
         from nsr_engine.relative import fit_relative
@@ -642,6 +645,7 @@ def fit_theta(
             program, arrays, y, starts=starts, max_nfev=max_nfev,
             method=constant_fit or ("custom" if optimizer is not None else "relative_slp"),
             optimizer=optimizer, n_solve=n_solve, active_rows=active_rows, seed=seed, stats=stats,
+            objective=relative_objective,
         )
     if objective != "mse" or constant_fit is not None:
         raise ValueError("unsupported constant fitting objective or solver")

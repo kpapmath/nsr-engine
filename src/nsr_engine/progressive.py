@@ -23,7 +23,7 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from nsr_engine.freeconst import FitStats, Program, _Node
-from nsr_engine.relative import _affine, _count, _step, positive_targets
+from nsr_engine.relative import RELATIVE, _affine, _count, _step
 
 _MULTIPLIERS = (1.0, 0.5, 0.25, 0.125)
 
@@ -49,10 +49,16 @@ class Problem:
     """A compiled structure bound to its fitting rows, with counted evaluations."""
 
     def __init__(self, program: Program, arrays: Mapping[str, np.ndarray], y, *,
-                 stats: FitStats | None = None, active_rows: int | None = None, seed: int = 0):
+                 stats: FitStats | None = None, active_rows: int | None = None, seed: int = 0,
+                 objective=None):
         self.program = program
         self.arrays = {k: np.asarray(v, dtype=np.float64) for k, v in arrays.items()}
-        self.y = positive_targets(y)
+        self.objective = objective or RELATIVE
+        self.y = self.objective.checked(y)
+        # Residual (pred - y) / d computed as pred / d - y / d: bitwise
+        # pred / y - 1.0 for positive targets under the relative objective.
+        self.d = self.objective.scale(self.y)
+        self.t = self.y / self.d
         self.n = len(self.y)
         self.m = program.n_params
         self.stats = FitStats() if stats is None else stats
@@ -74,7 +80,7 @@ class Problem:
             pred = self.program.evaluate(self.arrays, theta, self.n)
             if pred is None:
                 return np.inf
-            residual = pred / self.y - 1.0
+            residual = pred / self.d - self.t
         if not np.isfinite(residual).all():
             return np.inf
         return float(np.abs(residual).max())
@@ -86,8 +92,8 @@ class Problem:
             if pair is None:
                 raise ValueError("invalid parameters")
             pred, jac = pair
-            residual = pred / self.y - 1.0
-            jac = jac / self.y[:, None]
+            residual = pred / self.d - self.t
+            jac = jac / self.d[:, None]
         if not (np.isfinite(residual).all() and np.isfinite(jac).all()):
             raise ValueError("invalid Jacobian or residual")
         return residual, jac
@@ -251,7 +257,9 @@ def scaled_starts(program: Program, arrays: Mapping[str, np.ndarray], y) -> list
     m = program.n_params
     if not m:
         return []
-    target = float(np.median(np.abs(y)))
+    # Fallbacks only for targets that are mostly zero; positive targets keep
+    # their median.
+    target = float(np.median(np.abs(y))) or float(np.max(np.abs(y))) or 1.0
     primary = np.ones(m)
     additive = np.zeros(m, dtype=bool)
 

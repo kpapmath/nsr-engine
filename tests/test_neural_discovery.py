@@ -42,8 +42,12 @@ def test_directions_and_invalid_rows():
         assert _metric_from_residuals(np.array([y - 3]), "max_abs_relative",
                                       y=np.array([y])) == expected
         assert _metric_from_residuals(np.log([y / 3]), "max_rel") == pytest.approx(expected)
-    for bad in (0, -1, np.nan, np.inf):
-        with pytest.raises(ValueError, match="strictly positive"):
+    # Negative targets are allowed (relative error |ŷ/y - 1|); zeros need a
+    # stabilized or absolute objective; nonfinite targets are always rejected.
+    with pytest.raises(ValueError, match="nonzero targets"):
+        engine().fit([[1], [1]], [1, 0])
+    for bad in (np.nan, np.inf):
+        with pytest.raises(ValueError, match="finite targets"):
             engine().fit([[1], [1]], [1, bad])
     with pytest.raises(ValueError):
         signed_relative([1, np.nan], [1, 2])

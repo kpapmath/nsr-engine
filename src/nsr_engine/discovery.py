@@ -17,7 +17,7 @@ from nsr_engine._neural_policy import PrefixPolicy
 from nsr_engine.engine import _time_budget
 from nsr_engine.freeconst import count_params, fit_theta
 from nsr_engine.pareto import ParetoFront, ParetoPoint
-from nsr_engine.relative import positive_targets, signed_relative
+from nsr_engine.relative import objective_of, signed_relative
 
 
 def configure(engine):
@@ -50,6 +50,8 @@ def configure(engine):
         engine.max_depth = engine.max_len
     if engine.max_nodes is None:
         engine.max_nodes = engine.max_len
+    if config is not None and config.separation.enabled:
+        _check_separation(engine, config.separation)
     if engine.const_fit_max_nfev is None:
         engine.const_fit_max_nfev = 13
     for name in ("max_len", "max_nodes", "max_depth", "unique_budget", "max_attempts",
@@ -69,6 +71,26 @@ def configure(engine):
             or not 0 < engine.elite_frac <= 1 or not 0 < engine.reward_epsilon <= 1
             or not engine.lr > 0):
         raise ValueError("invalid lambda_grid, elite_frac, reward_epsilon or lr")
+
+
+def _check_separation(engine, sep):
+    """A separated candidate needs room: about max_nodes tokens, 0.35 max_nodes constants."""
+    if engine.discovery_mode != "hierarchical":
+        raise ValueError("separation requires discovery_mode='hierarchical'")
+    if not sep.separate:
+        return
+    tokens = math.ceil(0.8 * engine.max_nodes)
+    consts = math.floor(0.35 * engine.max_nodes)
+    problems = []
+    if engine.max_len < tokens:
+        problems.append(f"max_len={engine.max_len} < {tokens} (0.8 * max_nodes)")
+    for name in ("search_max_free_consts", "refine_max_free_consts"):
+        if getattr(engine, name) < consts:
+            problems.append(f"{name}={getattr(engine, name)} < {consts} (0.35 * max_nodes)")
+    if problems:
+        raise ValueError("separation with max_nodes=%d cannot reach a full separated tree: %s. "
+                         "Raise max_len and the free-constant caps, or lower max_nodes."
+                         % (engine.max_nodes, "; ".join(problems)))
 
 
 def node_count(expr, cap):
@@ -99,12 +121,12 @@ def check_literals(text):
             raise ValueError("serialization_range")
 
 
-def _export(program, theta, arrays, X, y, cap):
+def _export(program, theta, arrays, X, y, cap, objective=None):
     sp = require_sympy()
     pred = program.evaluate(arrays, theta, len(y))
     if pred is None:
         raise ValueError("invalid_domain")
-    residual = signed_relative(pred, y)
+    residual = signed_relative(pred, y, objective)
     # Only generated positional identifiers enter the SymPy parser.
     with _time_budget(2.0):
         expr = program.to_sympy(theta, sp.Symbol, sp, exact=True)
@@ -119,7 +141,7 @@ def _export(program, theta, arrays, X, y, cap):
         exported = eval_sympy_on(restored, X)
         if exported is None:
             raise ValueError("export_domain")
-        errors = signed_relative(exported, y)
+        errors = signed_relative(exported, y, objective)
         if (not np.allclose(pred, exported, rtol=1e-10, atol=0)
                 or not np.allclose(residual, errors, rtol=1e-10, atol=1e-12)):
             raise ValueError("serialization_parity")
@@ -151,14 +173,15 @@ def _candidate(engine, key, arrays, X, y, attempt, incumbent=None):
                 optimizer=engine.const_optimizer, constant_fit=engine.constant_fit,
                 max_nfev=engine.refine_max_nfev if full else engine.const_fit_max_nfev,
                 n_solve=None if full else 2, active_rows=engine.const_fit_rows,
-                seed=engine.random_state, stats=stats,
+                seed=engine.random_state, stats=stats, relative_objective=objective_of(engine),
             )
             stats.n_early_exit += int(early)
             theta = tuple(map(float, fitted))
         finally:
             stats.seconds += time.perf_counter() - start_time
     try:
-        expr, size, error, worst = _export(program, theta, arrays, X, y, engine.max_nodes)
+        expr, size, error, worst = _export(program, theta, arrays, X, y, engine.max_nodes,
+                                           objective_of(engine))
     except Exception as exc:
         # Keep the fit for the recorder: export can fail after a good fit.
         exc.theta, exc.fit_loss = theta, fit_loss
@@ -218,7 +241,7 @@ def _update(engine, policy, optimizer, trace, rewards):
 
 def prepare(engine, X, y):
     """Validate raw inputs; return (DataFrame, float64 matrix, y, positional names)."""
-    y = positive_targets(y)
+    y = objective_of(engine).checked(y)
     matrix = np.asarray(X, dtype=np.float64)
     if (matrix.ndim != 2 or len(matrix) != len(y) or not matrix.shape[1]
             or not np.isfinite(matrix).all()):
@@ -337,6 +360,12 @@ def discover(engine, X, y):
     return front
 
 
+def _objective_header(engine) -> dict:
+    """Recorder header entry for a non-default objective (absent for 0.12 headers)."""
+    objective = objective_of(engine)
+    return {} if objective.legacy else dict(objective=objective.to_dict())
+
+
 def _recorder(engine, config, X, matrix, y, features):
     if config is None or not config.recorder.enabled:
         return None
@@ -351,7 +380,8 @@ def _recorder(engine, config, X, matrix, y, features):
                     config_fingerprint=config.fingerprint(), seed=engine.random_state,
                     pow_domain=engine.pow_domain, solver=engine.constant_fit,
                     screen_nfev=engine.const_fit_max_nfev, refine_nfev=engine.refine_max_nfev,
-                    starts=list(engine.const_screen_starts), n_random_starts=engine.n_random_starts),
+                    starts=list(engine.const_screen_starts), n_random_starts=engine.n_random_starts,
+                    **_objective_header(engine)),
         rows=dict(X=matrix, y=y) if r.store_rows else None)
 
 

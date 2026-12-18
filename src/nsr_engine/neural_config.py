@@ -141,6 +141,54 @@ class DecompositionConfig:
 
 
 @dataclass(frozen=True)
+class SeparationConfig:
+    """0.13: learned log root and low-rank separable decomposition.
+
+    ``log_root`` lets the controller model ``ln y`` at the root (the export is
+    ``exp(child)``). ``separate`` offers ``SEPARATE(rank, grouping, budget)``
+    at slots with a numeric target: the slot becomes
+    ``C0 + sum_r C_r * prod_g child_{r,g}``, each child restricted to the
+    variables of its group. ``budget_splits`` are the learned choices of the
+    fraction of the slot's remaining token room that the children may use,
+    shared equally among them (at least one token each). The Stage-1 settings control grid
+    detection, the scattered-data surrogate and the CP-ALS that supplies child
+    targets; none of them scores a candidate.
+
+    ``oracle`` is for benchmark reference arms only: ``{"rank": R,
+    "grouping": [[...], ...]}`` restricts the rank and grouping heads to the
+    given choice. It is ``None`` (off) in every normal use.
+    """
+
+    enabled: bool = False
+    log_root: bool = True
+    separate: bool = True
+    max_rank: int = 3
+    max_groupings: int = 16
+    budget_splits: tuple[float, ...] = (0.25, 0.5, 1.0)
+    nested: bool = True
+    # Stage-1 analysis
+    grid_coverage: float = 0.5
+    max_grid_levels: int = 64
+    max_cells: int = 20_000
+    surrogate_levels: int = 8
+    surrogate_folds: int = 5
+    surrogate_rows: int = 1500
+    table_starts: int = 1
+    table_iterations: int = 15
+    als_starts: int = 2
+    als_iterations: int = 150
+    lawson_iterations: int = 4
+    # Child targets, child fits and sequential replacement
+    resolve_iterations: int = 10
+    span_offset: bool = False
+    child_fit_iterations: int = 8
+    child_loss: str = "absolute"
+    analysis_conditioning: bool = True
+    aux_reward_weight: float = 0.0
+    oracle: dict | None = None
+
+
+@dataclass(frozen=True)
 class NeuralDiscoveryConfig:
     recorder: RecorderConfig = field(default_factory=RecorderConfig)
     progressive: ProgressiveConfig = field(default_factory=ProgressiveConfig)
@@ -148,12 +196,14 @@ class NeuralDiscoveryConfig:
     exploration: ExplorationConfig = field(default_factory=ExplorationConfig)
     context: ContextConfig = field(default_factory=ContextConfig)
     decomposition: DecompositionConfig = field(default_factory=DecompositionConfig)
+    separation: SeparationConfig = field(default_factory=SeparationConfig)
 
     @property
     def guided(self) -> bool:
         """Whether any stage that changes the search is enabled."""
         return any(getattr(self, name).enabled for name in
-                   ("progressive", "domain", "exploration", "context", "decomposition"))
+                   ("progressive", "domain", "exploration", "context", "decomposition",
+                    "separation"))
 
     def validate(self) -> "NeuralDiscoveryConfig":
         p, e = self.progressive, self.exploration
@@ -189,6 +239,23 @@ class NeuralDiscoveryConfig:
                 or not k.splits or any(not 0 < s < 1 for s in k.splits)
                 or k.child_fit_nfev < 2 or k.max_rows < 2):
             raise ValueError("decomposition needs operators among + - * /, splits in (0, 1)")
+        sep = self.separation
+        if (sep.max_rank < 1 or sep.max_groupings < 1 or not sep.budget_splits
+                or any(not 0 < v <= 1 for v in sep.budget_splits)
+                or not 0 < sep.grid_coverage <= 1 or sep.max_grid_levels < 2
+                or sep.max_cells < 4 or sep.surrogate_levels < 2 or sep.surrogate_folds < 2
+                or sep.surrogate_rows < 10 or sep.als_starts < 1 or sep.als_iterations < 1
+                or sep.table_starts < 1 or sep.table_iterations < 1
+                or sep.lawson_iterations < 0 or sep.resolve_iterations < 1
+                or sep.child_fit_iterations < 1 or sep.aux_reward_weight < 0
+                or sep.child_loss not in ("absolute", "exp_relative")
+                or not (sep.log_root or sep.separate)):
+            raise ValueError("invalid separation settings")
+        if sep.oracle is not None:
+            if (not isinstance(sep.oracle, dict) or set(sep.oracle) != {"rank", "grouping"}
+                    or not 1 <= int(sep.oracle["rank"]) <= sep.max_rank
+                    or len(sep.oracle["grouping"]) < 2):
+                raise ValueError("separation.oracle needs a rank <= max_rank and >= 2 groups")
         for value in asdict(self).values():
             for item in value.values():
                 if isinstance(item, float) and not math.isfinite(item):
@@ -196,7 +263,12 @@ class NeuralDiscoveryConfig:
         return self
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        # A default (off) separation section is omitted, so 0.12 configs keep
+        # their dict form and fingerprint.
+        if self.separation == SeparationConfig():
+            del data["separation"]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "NeuralDiscoveryConfig":
