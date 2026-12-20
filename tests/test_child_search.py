@@ -129,11 +129,14 @@ def test_selected_child_is_the_argmin_of_recorded_losses(searched):
                for k, (v, n) in enumerate(zip(x["losses"], x["tokens"]))]
         assert min(key)[2] == x["selected"]
         assert len(x["losses"]) >= 3
-    for info, tokens in zip(env.infos, trace.tokens):
+    for info in env.infos:
         if info.child_search:
-            # The winner's loss is the child loss that conditions the rest.
-            assert [x["losses"][x["selected"]] for x in info.child_search] == \
-                info.child_losses[:len(info.child_search)]
+            # The winner's loss is the child loss that conditions the rest. A
+            # winner's own nested children come first, so the winners' losses
+            # form an ordered subsequence of the sample's child losses.
+            remaining = iter(info.child_losses)
+            assert all(any(v == w for v in remaining)
+                       for w in (x["losses"][x["selected"]] for x in info.child_search))
 
 
 def test_child_cache_is_deterministic_for_a_seed():
