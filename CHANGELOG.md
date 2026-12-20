@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.13.1
+
+All new options are off by default. With them off, 0.13.0 is reproduced
+token for token (checked against a fixture made by the 0.13.0 release), and
+the 0.11/0.12 search paths, defaults and saved configurations are unchanged.
+See [docs/separable_discovery.md](docs/separable_discovery.md#child-search-and-fixes-0131).
+
+### Added
+
+- Child search (`SeparationConfig.child_search`): every child of an
+  outermost separation is sampled K times from the same policy state (clone
+  rows); the candidate with the lowest loss on its CP target is kept (ties:
+  fewer tokens). FORK/JOIN decisions in the trace keep replay, `subset` and
+  `merge` exact. The policy gradient flows through the chosen child; an
+  optional child-level credit (`child_credit_weight`) trains on every
+  candidate with the reward `-log(1e-12 + loss)` and a baseline per (depth,
+  group size).
+- A fit-wide child cache keyed by (target, group, room) that offers cached
+  children again as forced candidates; `min_child_room`, which masks ranks,
+  groupings and splits that starve a child (bindings reported); a greedy
+  budget option; longer child fits with a free outer scale; child R² and
+  maximum error in `provenance["sampled"]`.
+- `separable.cp_refine` (`cp_refine_iterations`): joint trust-region
+  refinement of a CP decomposition. CP-ALS stalls on exact but
+  ill-conditioned rank-3 tensors; on planted 12³ grids the refinement reached
+  machine precision where 3,000 ALS sweeps stopped near 2e-3.
+- Safe starts (`DomainConfig.safe_starts`): finite starts for nested
+  `exp`/`pow`, an LP solve of the outer affine constants, and shrunk default
+  starts. Invalid starts are reported by family in
+  `discovery_stats_["start_families"]`.
+- `failed_child_fallback`: a failed child gets a safe start and its rank term
+  a zero scale, so the joint fit starts finite.
+- `DomainConfig.stable_export`: export settles SymPy's re-printing to a fixed
+  point instead of rejecting it; value-parity tolerances are unchanged.
+- Search health: per-head entropy per batch, an entropy floor, a collapse
+  guard that restarts the separation heads, a training-only `training_reward`
+  (`"log_ratio"`, `"smooth"`), a polish reserve
+  (`ProgressiveConfig.polish_reserve`) and a re-solve cache.
+- `discovery_stats_["separated"]`, `["child_losses"]`, `["polish"]` and
+  `["export_resettled"]`.
+- Suite g (planted rank-3 log-separable targets), the six-arm benchmark
+  `examples/separable_fix_arms.py`, its analysis and diagnostics, and the
+  pre-registration `docs/separable_fix_preregistration.md`.
+
+### Measured
+
+Pre-registered (`docs/separable_fix_preregistration.md`), 150 synthetic data
+sets, six arms, compute-matched. **The registered success criterion was not
+met.**
+
+- Primary 1 (positive): `child` beats 0.13.0 separation on suites a-c2 and g,
+  median −10.2 pp at cap 60 (89/21, Holm p = 1.3e-11) and −17.8 pp at cap 100
+  (105/5, p = 1.1e-18), with no loss on the non-separable controls.
+- Primary 2 (failed): no arm recovered any noise-free planted target
+  (E ≤ 1e-4): 0/10 for every arm, the oracle arm included.
+- Learning adds nothing: `child` ties `child_frozen` (untrained policy),
+  median Δ 0.0 pp at both caps (p = 0.25, 0.46). The gain comes from child
+  search itself (−7.8/−11.5 pp over the Stage 2-4 fixes alone, which give
+  −2.7/−3.2 pp).
+- Median child loss 1.31 → 0.45; separated export rejections 38% → 10%;
+  valid fraction on planted suites 0.39 → 0.48 (below the 0.5 gate);
+  time per batch 9.3 s → 19.1 s.
+- Wall-matched secondary: `child` still beats 0.13.0 separation, −7.4 pp at
+  cap 60 (74/36, p = 9e-5) and −13.3 pp at cap 100 (86/24, p = 1.3e-12), but
+  shows no gain on suites b and g at cap 60.
+
 ## 0.13.0
 
 ### Added

@@ -59,6 +59,8 @@ class ProgressiveConfig:
     least_squares_nfev: int = 20
     max_solver_evaluations: int | None = None
     max_wall_seconds: float | None = None
+    # 0.13.1: share of the wall and work limits kept for the final promotions.
+    polish_reserve: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,9 @@ class DomainConfig:
     scaled_starts: bool = True
     normalize: bool = False
     drop_constant_features: bool = True
+    # 0.13.1: starts that are finite by construction, and value-parity export.
+    safe_starts: bool = False
+    stable_export: bool = False
 
 
 @dataclass(frozen=True)
@@ -157,6 +162,31 @@ class SeparationConfig:
     ``oracle`` is for benchmark reference arms only: ``{"rank": R,
     "grouping": [[...], ...]}`` restricts the rank and grouping heads to the
     given choice. It is ``None`` (off) in every normal use.
+
+    0.13.1 (all off by default; with them off 0.13.0 is reproduced token for
+    token). ``child_search`` samples ``child_samples`` complete candidates for
+    every child slot of an outermost separation from the same controller
+    state (clone rows; FORK/JOIN in the trace), fits each to its target
+    (``child_search_iterations`` SLP steps, with its outer scale free under
+    ``child_projection``) and keeps the lowest loss, ties to fewer tokens.
+    ``child_cache_size`` best children per (target, group, room) are kept
+    fit-wide and ``child_cache_offer`` of them are offered again as forced
+    candidates. ``min_child_room`` (a fraction of ``max_len``) masks ranks,
+    groupings and budget splits that cannot give every child that many
+    tokens; ``child_budget`` is ``"equal"`` (shared) or ``"greedy"`` (each
+    child may use what is left, keeping the minimum for later children).
+    ``child_credit_weight`` adds a training-only REINFORCE term per
+    candidate child, reward ``-log(1e-12 + loss)``, baseline per (depth,
+    group size) with decay ``child_credit_decay``. ``cp_refine_iterations``
+    refines a chosen CP decomposition by joint trust-region least squares.
+    ``failed_child_fallback`` gives a failed child safe constants and its
+    rank term a zero scale; ``resolve_cache`` reuses identical re-solves.
+    ``head_entropy_floor`` (nats, weight ``head_entropy_weight``) penalizes
+    LOG, SEPARATE, rank, grouping and budget heads whose batch entropy falls
+    below it; ``collapse_new_rate`` restarts the heads after
+    ``collapse_batches`` batches with fewer new structures than that share.
+    ``training_reward`` (``"objective"``, ``"log_ratio"``, ``"smooth"``)
+    selects the training-only error; final scoring is unchanged.
     """
 
     enabled: bool = False
@@ -186,6 +216,37 @@ class SeparationConfig:
     analysis_conditioning: bool = True
     aux_reward_weight: float = 0.0
     oracle: dict | None = None
+    # 0.13.1 child search: best-of-K children per slot (see docs/separable_discovery.md)
+    child_search: bool = False
+    child_samples: int = 4
+    child_budget: str = "equal"
+    min_child_room: float = 0.0
+    child_search_iterations: int = 24
+    child_projection: bool = True
+    child_cache_size: int = 3
+    child_cache_offer: int = 1
+    child_credit_weight: float = 0.0
+    child_credit_decay: float = 0.9
+    # 0.13.1 fixes and search health
+    failed_child_fallback: bool = False
+    resolve_cache: bool = False
+    cp_refine_iterations: int = 0
+    head_entropy_floor: float = 0.0
+    head_entropy_weight: float = 0.05
+    collapse_new_rate: float = 0.0
+    collapse_batches: int = 5
+    training_reward: str = "objective"
+
+
+_ADDED_0131 = {
+    "progressive": ("polish_reserve",),
+    "domain": ("safe_starts", "stable_export"),
+    "separation": ("child_search", "child_samples", "child_budget", "min_child_room",
+                   "child_search_iterations", "child_projection", "child_cache_size",
+                   "child_cache_offer", "child_credit_weight", "child_credit_decay",
+                   "failed_child_fallback", "resolve_cache", "cp_refine_iterations", "head_entropy_floor", "head_entropy_weight",
+                   "collapse_new_rate", "collapse_batches", "training_reward"),
+}
 
 
 @dataclass(frozen=True)
@@ -249,8 +310,17 @@ class NeuralDiscoveryConfig:
                 or sep.lawson_iterations < 0 or sep.resolve_iterations < 1
                 or sep.child_fit_iterations < 1 or sep.aux_reward_weight < 0
                 or sep.child_loss not in ("absolute", "exp_relative")
-                or not (sep.log_root or sep.separate)):
+                or not (sep.log_root or sep.separate)
+                or sep.child_samples < 1 or sep.cp_refine_iterations < 0 or sep.child_budget not in ("equal", "greedy")
+                or not 0 <= sep.min_child_room < 1 or sep.child_search_iterations < 1
+                or sep.child_cache_size < 0 or sep.child_cache_offer < 0
+                or sep.child_credit_weight < 0 or not 0 <= sep.child_credit_decay < 1
+                or sep.head_entropy_floor < 0 or sep.head_entropy_weight < 0
+                or not 0 <= sep.collapse_new_rate < 1 or sep.collapse_batches < 1
+                or sep.training_reward not in ("objective", "log_ratio", "smooth")):
             raise ValueError("invalid separation settings")
+        if not 0 <= p.polish_reserve < 1:
+            raise ValueError("progressive.polish_reserve must be in [0, 1)")
         if sep.oracle is not None:
             if (not isinstance(sep.oracle, dict) or set(sep.oracle) != {"rank", "grouping"}
                     or not 1 <= int(sep.oracle["rank"]) <= sep.max_rank
@@ -268,6 +338,15 @@ class NeuralDiscoveryConfig:
         # their dict form and fingerprint.
         if self.separation == SeparationConfig():
             del data["separation"]
+        # Fields added in 0.13.1 are omitted at their defaults, so earlier
+        # configs keep their dict form and fingerprint.
+        for section, names in _ADDED_0131.items():
+            if section not in data:
+                continue
+            for name in names:
+                default = getattr(type(getattr(self, section))(), name)
+                if data[section].get(name) == default:
+                    del data[section][name]
         return data
 
     @classmethod

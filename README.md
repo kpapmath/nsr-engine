@@ -326,6 +326,10 @@ hierarchical controller model `ln y` at the root and split a slot into a
 low-rank sum of products of children restricted to groups of variables, with
 child targets from a training-only CP decomposition. See
 [examples/separable_discovery.py](examples/separable_discovery.py).
+0.13.1 adds opt-in child search (best-of-K children with a cache) and fixes
+for candidates that failed before fitting or at export
+([child search](docs/separable_discovery.md#child-search-and-fixes-0131),
+[example](examples/separable_child_search.py)).
 
 `max_abs_relative` accepts nonzero targets of either sign. For targets with
 zeros, pass `error_mode="stabilized"` with an `error_floor`, or

@@ -584,6 +584,90 @@ def cp_als(T: np.ndarray, mask: np.ndarray | None, rank: int, *, starts: int = 3
     return CPResult(units, weights, b, e, rms, norm, coefs, sweeps, raw=factors)
 
 
+def cp_refine(T: np.ndarray, mask: np.ndarray | None, result: CPResult, *, iterations: int,
+              offset: bool = True, scale: np.ndarray | None = None,
+              counter: dict | None = None) -> CPResult:
+    """Joint Gauss-Newton (trust-region) refinement of every CP factor (0.13.1).
+
+    ALS converges slowly on nearly collinear factors ("swamps"); a joint
+    least-squares step on all factors and the offset does not. Starts from
+    ``result.raw`` and returns the better of the two by maximum error on the
+    observed cells (scaled by ``scale`` when given). Unconstrained only.
+    """
+    from scipy.optimize import least_squares
+
+    T = np.asarray(T, dtype=np.float64)
+    mask = np.ones(T.shape, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    counter = counter if counter is not None else {}
+    if result.raw is None or iterations < 1:
+        return result
+    shapes = [A.shape for A in result.raw]
+    rank = shapes[0][1]
+    sizes = [n * rank for n, _ in shapes]
+    idx = np.nonzero(mask)
+    target = T[idx]
+    inv = None if scale is None else 1.0 / np.asarray(scale, dtype=np.float64)[idx]
+    ndim = len(shapes)
+
+    def unpack(x):
+        factors, k = [], 0
+        for (n, _), size in zip(shapes, sizes):
+            factors.append(x[k:k + size].reshape(n, rank))
+            k += size
+        return factors, (x[k] if offset else 0.0)
+
+    def rows(factors):
+        return [A[i] for A, i in zip(factors, idx)]      # (cells, rank) per mode
+
+    def fun(x):
+        factors, b = unpack(x)
+        parts = rows(factors)
+        model = np.prod(parts, axis=0).sum(1) + b
+        r = model - target
+        counter["als_cells"] = counter.get("als_cells", 0) + T.size
+        return r if inv is None else r * inv
+
+    def jac(x):
+        factors, _ = unpack(x)
+        parts = rows(factors)
+        cells = len(target)
+        J = np.zeros((cells, sum(sizes) + int(offset)))
+        k = 0
+        for m in range(ndim):
+            other = np.prod([parts[q] for q in range(ndim) if q != m], axis=0)   # (cells, rank)
+            n = shapes[m][0]
+            cols = k + idx[m][:, None] * rank + np.arange(rank)[None, :]
+            np.put_along_axis(J, cols, other, axis=1)
+            k += n * rank
+        if offset:
+            J[:, -1] = 1.0
+        counter["als_cells"] = counter.get("als_cells", 0) + T.size * rank
+        return J if inv is None else J * inv[:, None]
+
+    x0 = np.concatenate([A.ravel() for A in result.raw] + ([np.array([result.offset])] if offset else []))
+    try:
+        with np.errstate(all="ignore"):
+            fit = least_squares(fun, x0, jac=jac, method="trf", max_nfev=iterations, x_scale="jac",
+                                xtol=1e-15, ftol=1e-15, gtol=1e-15)
+    except (ValueError, np.linalg.LinAlgError):
+        return result
+    if not np.isfinite(fit.x).all():
+        return result
+    factors, b = unpack(fit.x)
+    factors = [np.array(A) for A in factors]
+    model = cp_full(factors) + b
+    resid = np.abs(model[mask] - T[mask])
+    if scale is not None:
+        resid = resid / np.asarray(scale, dtype=np.float64)[mask]
+    e = float(resid.max())
+    counter["refine_evaluations"] = counter.get("refine_evaluations", 0) + int(fit.nfev)
+    if not e < result.max_error:
+        return result
+    units, weights, norm = gauge(factors, b)
+    rms = float(np.sqrt(np.mean((model[mask] - T[mask]) ** 2)))
+    return CPResult(units, weights, float(b), e, rms, norm, {}, result.sweeps, raw=factors)
+
+
 # ---------------------------------------------------------------------------
 # Groupings and grouped tensors
 # ---------------------------------------------------------------------------

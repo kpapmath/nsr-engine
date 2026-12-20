@@ -29,6 +29,7 @@ class Trace:
     decisions: list[Decision]
     log_prob: torch.Tensor
     entropy: dict[str, torch.Tensor]
+    extra: dict | None = None
 
 
 class PrefixPolicy(nn.Module):

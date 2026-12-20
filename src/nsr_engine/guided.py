@@ -28,7 +28,7 @@ from nsr_engine.domain import INVALID, analyze
 from nsr_engine.engine import _time_budget
 from nsr_engine.freeconst import fit_theta
 from nsr_engine.pareto import ParetoFront, ParetoPoint
-from nsr_engine.progressive import FitState, Problem, advance, scaled_starts, screen
+from nsr_engine.progressive import FitState, Problem, advance, safe_starts, scaled_starts, screen
 from nsr_engine.relative import objective_of, signed_relative
 
 _ERRORS = (ValueError, ArithmeticError, TimeoutError, RecursionError, TypeError)
@@ -85,10 +85,15 @@ class Context:
         self.rejections = {stage: Counter() for stage in ("generation", "prefit", "fit",
                                                           "export", "promotion")}
         self.recovered_starts = 0
+        self.start_families = {k: Counter() for k in ("total", "invalid", "winner", "no_finite_start")}
         self.started = time.perf_counter()
         p = config.progressive
         self.deadline = (self.started + p.max_wall_seconds
                          if p.enabled and p.max_wall_seconds is not None else None)
+        # 0.13.1: the search stops early enough to leave ``polish_reserve`` of
+        # the wall and work limits to the final promotions.
+        self.searching = False
+        self.reserve = p.polish_reserve if p.enabled else 0.0
         self.recorder = None
 
     def separation_work(self) -> float:
@@ -109,10 +114,13 @@ class Context:
 
     def out_of_budget(self) -> bool:
         p = self.config.progressive
-        if self.deadline is not None and time.perf_counter() > self.deadline:
-            return True
+        share = 1.0 - self.reserve if self.searching else 1.0
+        if self.deadline is not None:
+            limit = self.deadline if share == 1.0 else self.started + share * p.max_wall_seconds
+            if time.perf_counter() > limit:
+                return True
         return (p.enabled and p.max_solver_evaluations is not None
-                and self.work() >= p.max_solver_evaluations)
+                and self.work() >= share * p.max_solver_evaluations)
 
     def record(self, entry: Entry, stage: str, elapsed: float, before: dict, starts=None):
         if self.recorder is None:
@@ -155,7 +163,14 @@ class Context:
             check_literals(text)
             restored = sp.sympify(text)
             if str(restored) != text:
-                raise ValueError("unstable_serialization")
+                if not (self.config.domain.enabled and self.config.domain.stable_export):
+                    raise ValueError("unstable_serialization")
+                # 0.13.1: SymPy rewrites some printed forms when it parses them
+                # (numbers distributed over sums, re()/im() of real symbols,
+                # 1/sqrt(...)). Iterate to the printed fixed point; the value
+                # parity below is checked on the expression that is returned.
+                restored = _settle(sp, restored, text)
+                self.stats.extra["export_resettled"] = self.stats.extra.get("export_resettled", 0) + 1
             mapping = {sp.Symbol(k): sp.Symbol(v) for k, v in zip(self.features, self.X_raw.columns)}
             restored = restored.xreplace(mapping)
             size = node_count(restored, self.engine.max_nodes)
@@ -188,6 +203,20 @@ class Context:
         )
 
 
+def _settle(sp, restored, text, rounds=4):
+    """Re-parse until the printed form stops changing (at most ``rounds`` times)."""
+    for _ in range(rounds):
+        again = str(restored)
+        check_literals(again)
+        if again == text:
+            return restored
+        text = again
+        restored = sp.sympify(text)
+    if str(restored) != text:
+        raise ValueError("unstable_serialization")
+    return restored
+
+
 def _starts(ctx: Context, key, program, hint, linear=None):
     engine = ctx.engine
     m = program.n_params
@@ -209,7 +238,90 @@ def _starts(ctx: Context, key, program, hint, linear=None):
             if projected is not None:
                 starts.append(projected)
                 labels.append("separation_vp")
+    if ctx.config.domain.enabled and ctx.config.domain.safe_starts and m:
+        # 0.13.1: finite by construction, then the outer linear constants solved.
+        for start in safe_starts(program, ctx.arrays, ctx.y):
+            starts.append(start)
+            labels.append("safe")
+            solved = _solve_outer(ctx, key, program, start)
+            if solved is not None:
+                starts.append(solved)
+                labels.append("safe_lp")
+        for factor in (1e-1, 1e-2):
+            for start in engine._starts(key, m):
+                starts.append(start * factor)
+                labels.append("shrink")
     return starts, labels
+
+
+def _solve_outer(ctx: Context, key, program, theta):
+    """Minimax LP for the constants the expression is affine in (0.13.1 safe starts).
+
+    Without a log root the selected objective's residual ``(f - y) / d`` is
+    affine in those constants; under a log root ``ln |f|`` is, and the LP of
+    :func:`_project_linear` on ``ln |y|`` is used.
+    """
+    from nsr_engine.freeconst import compile_prefix
+    from nsr_engine.progressive import linear_slots
+    from nsr_engine.separable import minimax_linear
+
+    root = log_root_length(key, ctx.sign) if ctx.sign else 0
+    if root:
+        child = compile_prefix(key[root:], features=list(ctx.arrays), pow_domain=ctx.engine.pow_domain)
+        slots = linear_slots(child) if child is not None else []
+        return _project_linear(ctx, key, theta, slots) if slots else None
+    slots = linear_slots(program)
+    if not slots:
+        return None
+    rows = _lp_rows(ctx)
+    arrays = {k: v[rows] for k, v in ctx.arrays.items()}
+    n = len(rows)
+    theta = np.asarray(theta, dtype=np.float64).copy()
+    extra = ctx.stats.extra
+
+    def value(t):
+        extra["residual_evaluations"] = extra.get("residual_evaluations", 0) + 1
+        with np.errstate(all="ignore"):
+            out = program.evaluate(arrays, t, n)
+        if out is None:
+            return None
+        out = np.broadcast_to(np.asarray(out, dtype=np.float64), (n,))
+        return out if np.isfinite(out).all() else None
+
+    zero = theta.copy()
+    zero[slots] = 0.0
+    base = value(zero)
+    if base is None:
+        return None
+    columns = []
+    for slot in slots:
+        unit = zero.copy()
+        unit[slot] = 1.0
+        out = value(unit)
+        if out is None:
+            return None
+        columns.append(out - base)
+    y = ctx.y[rows]
+    d = ctx.objective.scale(y)
+    coef = minimax_linear(np.column_stack(columns) / d[:, None], (y - base) / d)
+    if coef is None:
+        return None
+    theta[slots] = coef
+    return theta
+
+
+def _lp_rows(ctx: Context):
+    rows = getattr(ctx, "_lp_rows_cache", None)
+    if rows is None:
+        limit = 1500
+        if ctx.n <= limit:
+            rows = np.arange(ctx.n)
+        else:
+            rng = np.random.default_rng(ctx.engine.random_state)
+            rows = np.unique(np.r_[np.argmin(ctx.y), np.argmax(ctx.y),
+                                   rng.choice(ctx.n, limit, replace=False)])
+        ctx._lp_rows_cache = rows
+    return rows
 
 
 def _project_linear(ctx: Context, key, theta, linear):
@@ -291,6 +403,9 @@ def evaluate_new(ctx: Context, entry: Entry, hint=None, linear=None) -> None:
                         ls_nfev=p.least_squares_nfev if p.least_squares_init else 0,
                         deadline=ctx.deadline, labels=labels)
                     defaults = labels.count("default")
+                    ctx.start_families["invalid"].update(entry.report.get("invalid_by_family", {}))
+                    ctx.start_families["total"].update(labels)
+                    ctx.start_families["winner"][entry.report.get("winner")] += 1
                     if (entry.report["invalid_by_family"].get("default", 0) == defaults
                             and entry.report["winner"] != "default"):
                         ctx.recovered_starts += 1
@@ -305,6 +420,12 @@ def evaluate_new(ctx: Context, entry: Entry, hint=None, linear=None) -> None:
             except ValueError as exc:
                 ctx.rejections["fit"]["no_finite_start" if "starting point" in str(exc)
                                        else "solver_failure"] += 1
+                if "starting point" in str(exc):
+                    ctx.start_families["invalid"].update(labels)
+                    ctx.start_families["total"].update(labels)
+                    separated = bool(entry.sampled and entry.sampled.get("separations"))
+                    ctx.start_families["no_finite_start"]["separated" if separated
+                                                         else "unseparated"] += 1
                 raise _Rejected(str(exc)) from exc
             finally:
                 ctx.stats.seconds += time.perf_counter() - fit_start
@@ -442,7 +563,8 @@ class ReplayBuffer:
         return merge([self.items[keys[i]][2] for i in sorted(picks)])
 
 
-def _update(engine, policy, optimizer, trace, rewards, entropy_weight, replay_trace, replay_weight):
+def _update(engine, policy, optimizer, trace, rewards, entropy_weight, replay_trace, replay_weight,
+            extra=None):
     metrics = {}
     for name, entropy in trace.entropy.items():
         metrics[name + "_entropy"] = float(entropy.mean())
@@ -465,6 +587,11 @@ def _update(engine, policy, optimizer, trace, rewards, entropy_weight, replay_tr
         imitation = -policy.replay(replay_trace).log_prob.mean()
         metrics["imitation_loss"] = float(imitation)
         loss = loss + replay_weight * imitation
+    if extra is not None:
+        term, info = extra(replay)
+        metrics.update(info)
+        if term is not None:
+            loss = loss + term
     optimizer.zero_grad()
     loss.backward()
     groups = {name: list(getattr(policy, name).parameters()) for name in trace.entropy}
@@ -486,6 +613,108 @@ def _update(engine, policy, optimizer, trace, rewards, entropy_weight, replay_tr
         torch.nn.utils.clip_grad_norm_(rest, engine.grad_clip_norm, error_if_nonfinite=True)
     optimizer.step()
     return metrics
+
+
+class _Health:
+    """0.13.1 training-only terms: child credit, head-entropy floor, collapse guard."""
+
+    def __init__(self, sep, policy):
+        self.sep, self.policy = sep, policy
+        self.baselines: dict = {}
+        self.streak = 0
+        self.restarts = 0
+
+    def collapsed(self, new_rate: float) -> bool:
+        self.streak = self.streak + 1 if new_rate < self.sep.collapse_new_rate else 0
+        if self.streak >= self.sep.collapse_batches:
+            self.streak = 0
+            return True
+        return False
+
+    def loss_terms(self, env):
+        sep = self.sep
+        records = getattr(env, "child_records", None) or []
+        size = len(env.infos)
+
+        def terms(replay):
+            term, info = None, {}
+            extra = replay.extra or {}
+            if sep.child_credit_weight > 0 and records and "clone_log_prob" in extra:
+                logp = extra["clone_log_prob"]
+                groups: dict = {}
+                for row, _, loss, depth, width, _ in records:
+                    if math.isfinite(loss):
+                        groups.setdefault((depth, width), []).append(
+                            (row - size, -math.log(1e-12 + loss)))
+                parts, rewards = [], []
+                for key, items in groups.items():
+                    values = np.array([v for _, v in items])
+                    base = self.baselines.get(key, float(values.mean()))
+                    index = torch.tensor([k for k, _ in items], dtype=torch.long)
+                    advantage = torch.tensor(values - base, dtype=logp.dtype)
+                    parts.append(-(advantage * logp[index]).sum())
+                    rewards.extend(values.tolist())
+                    d = sep.child_credit_decay
+                    self.baselines[key] = d * base + (1 - d) * float(values.mean())
+                if parts:
+                    term = sep.child_credit_weight * torch.stack(parts).sum() / len(rewards)
+                    info["child_credit_mean"] = float(np.mean(rewards))
+            if sep.head_entropy_floor > 0 and extra.get("head_entropy"):
+                deficit = [torch.relu(sep.head_entropy_floor - h) for h in extra["head_entropy"].values()
+                           if torch.is_tensor(h)]
+                if deficit:
+                    floor = sep.head_entropy_weight * torch.stack(deficit).sum()
+                    info["head_entropy_deficit"] = float(torch.stack(deficit).sum())
+                    term = floor if term is None else term + floor
+            return term, info
+
+        return terms
+
+
+def _training_error(ctx: Context, entry: Entry, kind: str) -> float:
+    """Training-only error without the saturation of max|f/y - 1| (0.13.1).
+
+    ``log_ratio``: ``max |ln(f / y)|`` for one-signed targets, a prediction of
+    the wrong sign or zero counting as 50. ``smooth`` (and ``log_ratio`` for
+    mixed signs): the 4-norm mean of the objective's residual.
+    """
+    theta = () if entry.state is None else tuple(map(float, entry.state.theta))
+    cached = getattr(entry, "_training_error", None)
+    if cached is not None and cached[0] == (kind, theta):
+        return cached[1]
+    with np.errstate(all="ignore"):
+        pred = entry.program.evaluate(ctx.arrays, np.asarray(theta, dtype=np.float64), ctx.n)
+        if pred is None:
+            value = math.inf
+        else:
+            pred = np.broadcast_to(np.asarray(pred, dtype=np.float64), (ctx.n,))
+            if kind == "log_ratio" and ctx.sign != 0:
+                ratio = pred / ctx.y
+                err = np.abs(np.log(np.where(ratio > 0, ratio, 1.0)))
+                err = np.where((ratio > 0) & np.isfinite(ratio), err, 50.0)
+                value = float(np.max(np.minimum(err, 50.0)))
+            else:
+                r = (pred - ctx.y) / ctx.objective.scale(ctx.y)
+                value = float(np.mean(np.abs(r) ** 4) ** 0.25) if np.isfinite(r).all() else math.inf
+    entry._training_error = ((kind, theta), value)
+    return value
+
+
+def _child_search_metrics(env, sep_env) -> dict:
+    items = [x for info in (env.infos or []) for x in info.child_search]
+    counter = sep_env.counter if sep_env is not None else {}
+    out = dict(searches=len(items), cache_wins=counter.get("child_cache_wins", 0),
+               min_room_binds=counter.get("min_room_binds", 0),
+               min_room_decisions=counter.get("min_room_decisions", 0))
+    chosen = [x["losses"][x["selected"]] for x in items]
+    every = [v for x in items for v in x["losses"]]
+    for name, values in (("selected_loss", chosen), ("candidate_loss", every),
+                         ("r2", [x["r2"] for x in items if x.get("r2") is not None])):
+        finite = [v for v in values if math.isfinite(v)]
+        out[name] = dict(n=len(values), infinite=len(values) - len(finite),
+                         **({} if not finite else dict(zip(("p10", "median", "p90"),
+                                                           np.quantile(finite, [.1, .5, .9]).tolist()))))
+    return out
 
 
 def _entropy_bits(tokens, operators) -> float:
@@ -579,6 +808,8 @@ def discover_guided(engine, X, y, config):
     restarts = e.restarts if e.enabled else 1
     iteration = 0
     stop = False
+    ctx.searching = True
+    health = _Health(sep, policy=None)
     for restart in range(restarts):
         if stop:
             break
@@ -587,6 +818,7 @@ def discover_guided(engine, X, y, config):
         engine.policy_ = policy
         generator = torch.Generator().manual_seed(seed)
         optimizer = torch.optim.Adam(policy.parameters(), lr=engine.lr) if engine.train_policy else None
+        health.policy = policy
         buffer = ReplayBuffer(e.replay_size if e.enabled else 0, e.replay_per_band)
         entropy_weight = (min(max(engine.entropy_weight, e.entropy_min), e.entropy_max)
                           if e.enabled and e.adaptive_entropy else engine.entropy_weight)
@@ -637,11 +869,21 @@ def discover_guided(engine, X, y, config):
                             separations=[dict(rank=x.rank, grouping=[list(g) for g in x.grouping])
                                          for x in info.separations],
                             child_losses=[float(v) for v in info.child_losses],
-                            log_child_loss=info.log_child_loss)
+                            log_child_loss=info.log_child_loss,
+                            **({} if not info.child_search else dict(child_search=info.child_search)))
                     evaluate_new(ctx, entry, info.theta_hints if info is not None else None,
                                  info.linear_slots if info is not None else None)
                     if entry.reason is not None:
                         engine.discovery_stats_["invalid"][entry.reason] += 1
+                    if entry.sampled is not None and entry.sampled["separations"]:
+                        separated = engine.discovery_stats_.setdefault(
+                            "separated", dict(unique=0, valid=0, reasons=Counter()))
+                        separated["unique"] += 1
+                        separated["valid"] += entry.reason is None
+                        if entry.reason is not None:
+                            separated["reasons"][entry.reason] += 1
+                        engine.discovery_stats_.setdefault("child_losses", []).extend(
+                            entry.sampled["child_losses"])
                     fresh.append(entry)
                 fps.append(cache[key].fingerprint)
             p = config.progressive
@@ -660,7 +902,10 @@ def discover_guided(engine, X, y, config):
                     base_rewards.append(-math.inf)
                     novelty.append(0.0)
                     continue
-                base = -math.log(engine.reward_epsilon + entry.point.score) - lam * entry.point.complexity
+                error = entry.point.score
+                if sep.enabled and sep.training_reward != "objective":
+                    error = _training_error(ctx, entry, sep.training_reward)
+                base = -math.log(engine.reward_epsilon + error) - lam * entry.point.complexity
                 bonus = min(e.novelty_cap, 1 / math.sqrt(seen_fp[fp])) if e.enabled else 0.0
                 base_rewards.append(base)
                 novelty.append(bonus)
@@ -676,7 +921,8 @@ def discover_guided(engine, X, y, config):
             if e.enabled and buffer.size and e.replay_batch:
                 replay_trace = buffer.sample(e.replay_batch, rng)
             metrics = _update(engine, policy, optimizer, trace, rewards, entropy_weight,
-                              replay_trace, e.replay_weight if e.enabled else 0.0)
+                              replay_trace, e.replay_weight if e.enabled else 0.0,
+                              extra=health.loss_terms(env) if sep.enabled else None)
             if e.enabled and buffer.size:
                 band_width = max(1, engine.max_nodes // 4)
                 for i, (key, fp, r) in enumerate(zip(trace.tokens, fps, base_rewards)):
@@ -720,6 +966,19 @@ def discover_guided(engine, X, y, config):
                     aux_reward_mean=float(np.mean(aux_rewards)) if aux_rewards else 0.0,
                     separation_work=ctx.separation_work(),
                 )
+                if trace.extra and trace.extra.get("head_entropy"):
+                    metrics["head_entropy"] = {k: float(v) for k, v in trace.extra["head_entropy"].items()}
+                if sep.training_reward != "objective":
+                    metrics["training_reward"] = sep.training_reward
+                if sep.child_search:
+                    metrics["child_search"] = _child_search_metrics(env, ctx.separation)
+                if sep.collapse_new_rate > 0 and optimizer is not None:
+                    if health.collapsed(metrics["new_structure_rate"]):
+                        policy.restart_heads(engine.random_state + 104729 * (health.restarts + 1))
+                        optimizer = torch.optim.Adam(policy.parameters(), lr=engine.lr)
+                        health.restarts += 1
+                        metrics["head_restart"] = True
+                    metrics["head_restarts"] = health.restarts
             if e.enabled and e.adaptive_entropy:
                 rolling.append(metrics["new_structure_rate"])
                 mean = float(np.mean(rolling))
@@ -735,6 +994,9 @@ def discover_guided(engine, X, y, config):
 
     entries = list(cache.values())
     p = config.progressive
+    ctx.searching = False
+    polish_started = time.perf_counter()
+    polish_work = ctx.work()
     if p.enabled:
         first = 1 if p.within_batch else 0
         for k in range(first, len(p.stage_iterations)):
@@ -742,6 +1004,12 @@ def discover_guided(engine, X, y, config):
             chosen = choose(valid, _stage_count(len(valid), p.stage_fractions[k], p.stage_min[k]),
                             config, rng)
             promote(ctx, chosen, p.stage_iterations[k], k + 1)
+    polish = dict(seconds=time.perf_counter() - polish_started, work=ctx.work() - polish_work)
+    if ctx.reserve:
+        polish.update(reserve=ctx.reserve,
+                      reserved_seconds=None if p.max_wall_seconds is None else ctx.reserve * p.max_wall_seconds,
+                      reserved_work=None if p.max_solver_evaluations is None
+                      else ctx.reserve * p.max_solver_evaluations)
     points = _archive(x.point for x in entries if x.point is not None)
     if not p.enabled and engine.refine_constants:
         points = _baseline_refine(ctx, cache, points)
@@ -755,6 +1023,8 @@ def discover_guided(engine, X, y, config):
         unique_structures=len({x.fingerprint for x in entries}), valid_unique=valid,
         rejections={k: dict(v) for k, v in ctx.rejections.items()},
         recovered_starts=ctx.recovered_starts, profile=prof,
+        start_families={k: dict(v) for k, v in ctx.start_families.items()}, polish=polish,
+        export_resettled=stats.extra.get("export_resettled", 0),
         recorder=None if ctx.recorder is None else ctx.recorder.summary(),
     )
     engine.discovery_report_ = dict(

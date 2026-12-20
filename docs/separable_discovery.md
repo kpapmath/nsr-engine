@@ -1,4 +1,4 @@
-# Learned separable decomposition (0.13.0)
+# Learned separable decomposition (0.13.0, 0.13.1)
 
 This opt-in `separation` section of `NeuralDiscoveryConfig` lets the
 hierarchical controller decide to model `ln y` and to split a slot into a
@@ -43,6 +43,11 @@ engine.discovery_stats_["separability"]     # training-only analysis report
 
 [examples/separable_discovery.py](../examples/separable_discovery.py) runs it
 on a synthetic separable target.
+
+0.13.1 adds child search and fixes for candidates that failed before fitting
+or at export, all opt-in: see
+[Child search and fixes (0.13.1)](#child-search-and-fixes-0131) and
+[examples/separable_child_search.py](../examples/separable_child_search.py).
 
 ## Why
 
@@ -448,3 +453,330 @@ this run, `log` and `sep` get `base`'s fit time. The pattern is the same:
 * **The narrower claim does not.** "The policy learns to find separable
   structure" is not supported: the benefit is the same with a frozen policy
   and on non-separable targets.
+
+## Child search and fixes (0.13.1)
+
+Every 0.13.1 option is off by default. With all of them off, 0.13.0 is
+reproduced token for token: `tests/data/separation_013_golden.json` holds
+samples, log-probabilities, child losses and a small fit's front made by the
+0.13.0 release, and `tests/test_child_search.py` checks them. The 0.11/0.12
+paths, the 0.12 golden fixture and saved configurations are unchanged; new
+fields are omitted from `to_dict()` at their defaults, so earlier
+configuration fingerprints do not change.
+
+### Why
+
+On separable targets 0.13.0 chose sensible structures (LOG, SEPARATE, a good
+grouping) but filled them badly. An instrumented 12-batch run on a planted
+rank-3 suite-g data set (seed 402, 2,587 training rows, `max_len=80`,
+`examples/separable_fix_diagnostics.py`) showed:
+
+| Measure (seed 402, 12 batches of 16) | 0.13.0 `sep013` | 0.13.1 `child` |
+| --- | --- | --- |
+| Unique / valid structures | 284 / 115 (0.405) | 284 / 153 (0.539) |
+| Separated unique (valid) | 28 (14) | 21 (18) |
+| Rejected: no finite start | 29 | 20 |
+| Rejected: unstable serialization | 61 (11 separated) | 0 |
+| Rejected: serialization parity | 25 (3 separated) | 33 |
+| Rejected: node cap | 54 | 78 |
+| Invalid starts, default / scaled | 174 / 107 | 120 / 77 (+ safe 28, shrink 160) |
+| Child loss, median / p90 (unit columns) | 1.48 / 9.37 | 0.318 / 1.04 |
+| Warm-start E of separated candidates, median | 0.85 | 0.76 |
+| Best training E | 0.446 | 0.2005 |
+| Seconds per batch / solver work | 6.8 / 15,513 | 8.75 / 20,246 |
+
+The right column is the `child` arm of the benchmark below (Stages 2-4
+plus child search) on the same data, seed and number of batches; it is not
+compute-matched (it used 31% more solver work).
+
+* The remaining "no finite start" structures are invalid for every
+  constant (for example a division by `x2 - x2`, or `exp(exp(exp(.)))` of a
+  wide input); the safe starts cannot and should not rescue them.
+* The parity rejections that remain are real disagreements between the
+  engine and the exported expression (for example `sin(423 x + 4e5)`, or
+  values that cancel to ~1e-10). Several miss the 1e-10 / 1e-12 tolerances
+  narrowly. The tolerances were kept.
+* More structures hit the node cap because more candidates now reach a
+  fit; the cap is the caller's `max_nodes`.
+
+* In 0.13.0 each child got `room // n_children` tokens and one sample from
+  the policy; the median child loss was 1.48 on unit-RMS factor columns, so
+  the children did not fit their targets.
+* Rejections before fitting were candidates whose every start overflowed;
+  export rejected fitted candidates because SymPy re-wrote the printed
+  form when it parsed it (`unstable_serialization`).
+
+### Stage 1: child search
+
+`SeparationConfig(child_search=True)`:
+
+* **Best of K.** When a child slot of an outermost separation opens, the
+  sampler copies the sample's whole state into `child_samples` clone rows:
+  the policy's hidden states and previous tokens, the partial tree, the
+  stack, masks, budgets and targets. Each clone samples one complete child
+  from that same state with the same variable mask and room. When all are
+  complete, each candidate is fitted to the child's target and the lowest
+  loss wins; ties go to fewer tokens, then to the earlier candidate. The
+  sample continues from the winner's state, so its tokens, its hidden state
+  and its log-probability are exactly those of a policy that sampled the
+  winner. Nested separations inside a child sample their own children once.
+* **The trace.** Two pseudo-decisions record the search: `FORK` (new clone
+  rows and their source rows) and `JOIN` (the parent row and its winner).
+  Replay applies them in order, so replay, `subset` and `merge` reproduce
+  every log-probability; clone rows are renumbered after the samples in
+  `FORK` order. `Trace.extra["clone_log_prob"]` holds each candidate's
+  log-probability.
+* **The gradient.** A sample's log-probability includes only its selected
+  children, so the policy gradient of the full-model reward flows through
+  the chosen child (the structure that was scored). The other candidates
+  enter training only through the optional child credit.
+* **Child credit** (`child_credit_weight > 0`, training only). Every
+  candidate gets the reward `-log(1e-12 + loss)` with a baseline per
+  (child depth, group size), an exponential average with decay
+  `child_credit_decay`. The term is `-weight * mean((r - b) * log p)` over
+  all candidates, and it is reported per batch as `child_credit_mean`. It
+  never enters final scoring.
+* **Child cache.** Fit-wide, keyed by a hash of the quantized unit target
+  column (two decimals), the group's variables and the child's room. It
+  keeps the `child_cache_size` best (loss, tokens, constants). At a fork,
+  `child_cache_offer` of them are offered as extra candidates: a clone that
+  is forced to emit the cached tokens while the masks allow them (then it
+  continues as an ordinary sample). Its tokens are still policy decisions
+  with recorded log-probabilities; a cached winner is self-imitation. The
+  cache is filled in sampling order and is deterministic for a seed; replay
+  never reads it.
+* **Room.** `min_child_room` (a fraction of `max_len`, rounded up) masks
+  ranks, groupings and budget splits that cannot give every child that many
+  tokens; `min_room_binds` / `min_room_decisions` report how often the mask
+  removes an option that was otherwise feasible. `child_budget="equal"`
+  shares the room equally (0.13.0); `"greedy"` lets each child use what is
+  left, keeping the minimum for later children.
+* **Child fits.** `child_search_iterations` SLP steps per candidate (8 in
+  0.13.0). With `child_projection`, the child's outer scale is free: the
+  fit minimizes `max |a f(theta) - t|`, each start gets its least-squares
+  `a` first (variable projection), and the SLP refines `a` and `theta`
+  together. The separated layout absorbs `a` in `C_r`, so the projection
+  ranks children by shape. With `span_offset`, an offset is free too. Every
+  candidate's loss, R² and maximum error against the unit column are in
+  `provenance["sampled"]["child_search"]`.
+* **CP refinement** (`cp_refine_iterations`). CP-ALS stalls on exact but
+  ill-conditioned low-rank tensors (nearly collinear factors). After the
+  ALS of a chosen (grouping, rank), a trust-region least-squares step on all
+  factors and the offset jointly (`separable.cp_refine`) is kept if it
+  lowers the maximum error. Its evaluations are charged as ALS cells.
+
+### Stage 2: candidates that fail before fitting
+
+* **Safe starts** (`domain.safe_starts`). Two vectors that are finite by
+  construction for nested `exp`/`pow`: constants inside the argument of
+  `exp` (`sinh`, `cosh`, `tan`), `pow`, `expC` and `powC`, and the constant
+  of `expC`/`powC` itself, start at 0 (or, in the second vector, at a small
+  value `0.1 / range` of the argument on the rows); elsewhere an added
+  constant starts at 0, a factor or divisor at 1, and a lone root constant
+  at the median `|y|`. Each is followed by a `safe_lp` start: the constants
+  the expression is jointly affine in along its top sum
+  (`progressive.linear_slots`) are solved by the existing minimax LP, on
+  `ln |y|` under a log root. A `shrink` family adds the default starts times
+  0.1 and 0.01. Invalid starts by family are in
+  `discovery_stats_["start_families"]`.
+* **Failed children** (`failed_child_fallback`). A child whose fit fails
+  gets the safe start as its hint and its rank term the scale `C_r = 0`, so
+  the joint fit starts from a finite point; the outer LP start is computed
+  as before.
+
+### Stage 3: export
+
+`domain.stable_export`: when the printed expression is not a fixed point of
+`str(sympify(.))` (numbers distributed over sums, `re()`/`im()` of symbols,
+`1/sqrt(...)` rewrites), export re-parses until the printed form stops
+changing (at most 4 rounds) and returns that expression; the existing value
+parity check on the training rows (`rtol=1e-10`) is applied to it.
+Candidates whose values disagree, or whose literals overflow
+(`serialization_range`), are still rejected. `discovery_stats_
+["export_resettled"]` counts the settled exports.
+
+### Stage 4: search health
+
+* **Head entropy** of LOG, SEPARATE (binary, where offered), rank, grouping
+  and budget is reported per batch (`history[k]["head_entropy"]`).
+  `head_entropy_floor` adds `weight * sum relu(floor - H)` to the training
+  loss.
+* **Collapse guard.** After `collapse_batches` consecutive batches whose
+  share of new structures is below `collapse_new_rate`, the separation
+  heads and the LOG/SEPARATE logits are re-initialized (seeded) and the
+  optimizer is rebuilt (`head_restarts`).
+* **Training reward** (`training_reward`). `"log_ratio"` trains on
+  `max |ln(f/y)|` for one-signed targets (a wrong-signed or zero prediction
+  counts as 50); `"smooth"` on the 4-norm of the objective's residual.
+  Selection, the front and final scores stay on the selected objective. The
+  reward used is recorded per batch.
+* **Polish reserve** (`progressive.polish_reserve`). The search stops at
+  `1 - reserve` of the wall and work limits; the final promotions get the
+  rest. `discovery_stats_["polish"]` reports the reserve and what it used.
+* **Re-solve cache** (`resolve_cache`). Span-constrained re-solves with an
+  identical tensor, grouping, rank, warm start and constraint bases are
+  reused (they recur when children come from the cache).
+
+### Configuration (0.13.1 fields, all off by default)
+
+| Field | Default | Benchmark `child` | Meaning |
+| --- | --- | --- | --- |
+| `SeparationConfig.child_search` | False | True | best-of-K child candidates |
+| `child_samples` | 4 | 4 | K |
+| `child_budget` | "equal" | "equal" | room split ("equal", "greedy") |
+| `min_child_room` | 0.0 | 0.0625 | minimum room per child, fraction of `max_len` |
+| `child_search_iterations` | 24 | 24 | SLP steps per candidate fit |
+| `child_projection` | True | True | free outer scale (variable projection) |
+| `child_cache_size` / `child_cache_offer` | 3 / 1 | 3 / 1 | children kept / offered per key |
+| `child_credit_weight` / `child_credit_decay` | 0.0 / 0.9 | 0.5 / 0.9 | child-level REINFORCE term |
+| `cp_refine_iterations` | 0 | 100 | joint CP refinement evaluations |
+| `failed_child_fallback` | False | True | safe start and `C_r = 0` for failed children |
+| `resolve_cache` | False | True | reuse identical re-solves |
+| `head_entropy_floor` / `head_entropy_weight` | 0.0 / 0.05 | 0.15 / 0.05 | per-head entropy floor (nats) |
+| `collapse_new_rate` / `collapse_batches` | 0.0 / 5 | 0.1 / 5 | collapse guard |
+| `training_reward` | "objective" | "log_ratio" | training-only error |
+| `DomainConfig.safe_starts` | False | True | safe, LP and shrink starts |
+| `DomainConfig.stable_export` | False | True | settle the printed form |
+| `ProgressiveConfig.polish_reserve` | 0.0 | 0.1 | share of the limits kept for the final polish |
+
+The benchmark values were fixed before the registered run; they were not
+tuned against it.
+
+### Cost model
+
+Child search is charged like the rest of separation work, in row-evaluation
+units: every candidate fit adds its evaluations times the child's support
+points, CP refinement adds its cells, and both enter `solver_work` and
+compute matching. Per separated sample with `n` children, child search
+costs about `K + offered` child fits per child instead of one, plus one
+re-solve per child (shared through `resolve_cache` when identical). Safe
+starts add up to 4 starts (each with an LP on at most 1,500 rows) and
+`2 x` the default starts to every screen.
+
+**Where the time goes.** A profile of the `child` arm (suite g, 2,587
+rows, `max_len=80`, 6 batches of 16, about 90 s):
+
+| Part | Seconds |
+| --- | --- |
+| Export (SymPy): `to_sympy` 26 s, `sympify` 15 s | 47 |
+| Constant fits (mostly the minimax LP, `linprog` 24 s) | 25 |
+| Sampling, including child-search fits at JOIN (7.6 s) | 14 |
+| Other | ~4 |
+
+Export, not child search, dominates. Declaring the symbols real did not make
+it faster. The waste removed (the re-solve cache, and a quarter of the SLP
+steps for candidates that start from cached constants) was not timed on its
+own. Per batch the `child` arm took 8.75 s against 6.8 s for `sep013` in the
+diagnostic above, because it fits K + 1 candidates per child; the benchmark
+charges that work to it.
+
+### Measured results (0.13.1)
+
+The design is pre-registered in
+[separable_fix_preregistration.md](separable_fix_preregistration.md), with
+hashes in `separable_fix_preregistration.sha256`; all 33 hashed files still
+matched after the compute-matched run. Seeds 601-620 on suites a-e (120 data
+sets) and 501-530 on suite g (30), six arms, compute-matched to `base`; four
+workers took 15.4 hours. Raw output is in `docs/separable_fix_runs/` and the
+analysis in `compute_analysis.json` / `.txt`. All 900 runs completed; none
+lacked a valid model.
+
+**Registered outcome: not a success.** Primary 1 is positive at both caps;
+primary 2 fails because no arm recovered any target.
+
+**Primary 1: `child` against `sep013`** on suites a, b, c1, c2 and g pooled
+(110 pairs), test E of the validation winner, Δ = E(`child`) − E(`sep013`):
+
+| Cap | `sep013` median E | `child` median E | Median Δ | Wins/losses | Wilcoxon p (Holm) | Suite d: `child` − `base` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 60 | 0.462 | 0.346 | −10.2 pp | 89/21 | 1.3e-11 | −18.7 pp, 19/1, not a loss |
+| 100 | 0.454 | 0.252 | −17.8 pp | 105/5 | 1.1e-18 | −25.0 pp, 20/0, not a loss |
+
+At cap 100 `child` wins on every suite (p ≤ 5e-4 per suite; suite d −6.5 pp,
+p = 0.001). At cap 60 the pooled gain holds, but its worst case is worse:
+1.41 against 0.78 for `sep013`.
+
+**Primary 2: recovery.** On the 10 noise-free suite-g data sets, no arm
+reached test E ≤ 1e-4: 0/10 for `base`, `sep013`, `sep_fix`, `child`,
+`child_frozen` and even `child_oracle`. The fixed-settings unit test agrees
+(0/5 with the oracle rank and grouping; best E 0.043-0.17). Child search
+makes children much better and models much more accurate, but it does not
+produce exact laws at this budget.
+
+**Secondary: what the gain comes from.**
+
+* **Learning still adds nothing measurable.** `child` against
+  `child_frozen` (the same machinery, untrained policy): median Δ 0.0 pp at
+  both caps, 49/43 (p = 0.25) at cap 60 and 42/48 (p = 0.46) at cap 100; no
+  suite reaches p < 0.05. Child credit, the entropy floor and the collapse
+  guard did not make the trained policy better than an untrained one. As in
+  0.13.0, the gain comes from what the actions do (now: best-of-K children,
+  the cache, longer projected child fits, CP refinement), not from learning
+  when or how to use them.
+* **Most of the gain is child search, not the Stage 2-4 fixes.**
+  `sep_fix` − `sep013`: −2.7 pp at cap 60 and −3.2 pp at cap 100 (pooled,
+  p ≤ 1.3e-5). `child` − `sep_fix`: −7.8 pp and −11.5 pp (p ≤ 1.5e-5).
+* **Children.** The median child loss on unit columns fell from 1.31
+  (`sep013`) and 1.31 (`sep_fix`) to 0.45 (`child`) and 0.13 with the oracle
+  grouping and rank. `child_oracle` beats `child` by 5.8 pp at cap 100
+  (p = 1.8e-8), mostly on suites e and g: choosing the grouping and rank is
+  still a real source of error.
+* **Valid fraction.** Valid unique structures on the planted suites: 0.393
+  (`sep013`), 0.461 (`sep_fix`), 0.479 (`child`). This is **below the
+  prompt's gate of 0.5**; reported, not tuned. Among separated structures
+  the valid fraction rose from 0.59 to 0.85, and the share of separated
+  candidates rejected at export fell from 0.38 to 0.10. The remaining
+  invalid structures are mostly unseparated ones that are invalid for every
+  constant.
+* **Head entropy.** The LOG and SEPARATE heads stay at about 0.27 nats in
+  every arm, above the 0.15 floor, so the floor rarely acted. The budget
+  head's entropy falls from 1.09 to 0.48 under child search because the
+  minimum room masks splits, not because of collapse.
+* **Time.** `child` takes 19.1 s per batch against 9.3 s for `sep013`
+  (K + 1 child fits per child). Under compute matching it runs fewer
+  batches for the same solver work.
+* **Extrapolation** (15% beyond the box, cap 100): `child` has the lower
+  median on six suites (b and c1 at p < 0.05, uncorrected) and a higher one
+  on suite e (+34.6 pp, 8/11, p = 0.077).
+
+**Wall-matched secondary** (`base`, `sep013`, `child`; `sep013` and `child`
+get `base`'s fit time on each data set; three workers; `wall_analysis.json`).
+Same endpoints, secondary only:
+
+| Cap | `sep013` median E | `child` median E | Median Δ | Wins/losses | Wilcoxon p (Holm) | Suite d: `child` − `base` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 60 | 0.439 | 0.336 | −7.4 pp | 74/36 | 9.0e-5 | −25.8 pp, 20/0 |
+| 100 | 0.437 | 0.268 | −13.3 pp | 86/24 | 1.3e-12 | −25.9 pp, 20/0 |
+
+With the same seconds, child search does about half as many batches
+(16.9 s against 7.6 s per batch) and still wins, by less. At cap 60 it shows
+no gain on suites b (+2.4 pp, 9/11) and g (+2.6 pp, 13/17); at cap 100 it
+wins on every suite (g: −5.7 pp, 18/12, p = 0.017). Recovery: 0/10 again.
+The hashed files still matched after this run.
+
+**Example.** [examples/separable_child_search.py](../examples/separable_child_search.py)
+runs 0.13.0 separation and child search on `ln y = 0.3 sin(u) v w + 0.2 exp(-u)`
+with the same solver work: E = 0.361 against 0.034 (one BLAS thread; 0.126
+against 0.0086 with several, the search being sensitive to floating-point
+details). Neither reaches E ≤ 1e-4. The target was chosen after trying four;
+child search was better on all four (0.48 vs 0.044, 0.34 vs 0.077, 1.00 vs
+0.98) and recovered none exactly.
+
+### Limitations (0.13.1)
+
+* **No exact recovery.** Better children give much lower error, but no arm
+  recovered a planted target in the benchmark, the unit test or the example.
+  CP targets themselves can be slightly wrong: on exact rank-3 grids CP-ALS
+  stalls near 2e-3, and `cp_refine` reaches machine precision only from a
+  good basin.
+* **The policy does not learn.** As in 0.13.0, an untrained policy with the
+  same actions does as well. Child credit and the entropy options did not
+  change that.
+* **Cost.** Child search roughly doubles the time per batch (16.9-19.1 s
+  against 7.6-9.3 s). It still wins under a wall-clock budget, by less, and
+  not on suites b and g at cap 60.
+* **Valid fraction** stays below one half on the planted suites (0.48),
+  mostly structures that are invalid for every constant.
+* **Worst cases.** At cap 60 the pooled worst case of `child` (1.41) is worse
+  than that of `sep013` (0.78), and suite-e extrapolation is worse at the
+  median.

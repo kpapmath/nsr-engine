@@ -302,3 +302,112 @@ def scaled_starts(program: Program, arrays: Mapping[str, np.ndarray], y) -> list
         if not any(np.array_equal(s, u) for u in unique):
             unique.append(s)
     return unique
+
+
+# Operators whose argument can overflow: constants inside start at zero.
+_GROWTH_UNARY = ("exp", "sinh", "cosh", "tan")
+
+
+def safe_starts(program: Program, arrays: Mapping[str, np.ndarray], y=None) -> list[np.ndarray]:
+    """Starts that are finite by construction for nested ``exp`` and ``pow`` (0.13.1).
+
+    Inside the argument of ``exp`` (``sinh``, ``cosh``, ``tan``), of ``pow``
+    and of ``expC``/``powC``, and for the constant of ``expC``/``powC``
+    itself, constants start at 0 (first vector) or at a small value scaled by
+    the argument's range on the rows (second vector). Elsewhere a constant
+    that is added starts at 0 and one that multiplies or divides at 1; a lone
+    constant at the root starts at the median ``|y|``. The outer linear
+    constants are left to the caller's linear solve.
+    """
+    m = program.n_params
+    if not m:
+        return []
+    n = len(next(iter(arrays.values()))) if arrays else 1
+    target = 1.0
+    if y is not None:
+        y = np.asarray(y, dtype=np.float64)
+        target = float(np.median(np.abs(y))) or float(np.max(np.abs(y))) or 1.0
+    zero = np.ones(m)
+    small = np.ones(m)
+
+    def spread(node: _Node) -> float:
+        values = _values(program, node, arrays, n)
+        if values is None:
+            return 1.0
+        width = float(np.ptp(values)) or float(np.max(np.abs(values)))
+        return width if width > 0 and np.isfinite(width) else 1.0
+
+    def visit(node: _Node, inside: bool, at_root: bool, scale: float) -> None:
+        kind = node.kind
+        if kind == "param":
+            if at_root:
+                zero[node.slot] = small[node.slot] = target
+            return
+        if kind == "punary":
+            zero[node.slot] = 0.0
+            small[node.slot] = 0.1 / spread(node.children[0])
+            visit(node.children[0], True, False, spread(node.children[0]))
+            return
+        if kind == "un":
+            grows = node.op in _GROWTH_UNARY
+            visit(node.children[0], inside or grows, False, spread(node.children[0]) if grows else scale)
+            return
+        if kind == "bin":
+            grows = node.op == "pow"
+            for child, sibling in zip(node.children, node.children[::-1]):
+                if child.kind == "param":
+                    denominator = node.op == "/" and child is node.children[1]
+                    if node.op in ("+", "-"):
+                        zero[child.slot] = small[child.slot] = 0.0
+                    elif denominator:
+                        zero[child.slot] = small[child.slot] = 1.0
+                    elif inside or grows:
+                        zero[child.slot] = 0.0
+                        small[child.slot] = 0.1 / spread(sibling)
+                    else:
+                        zero[child.slot] = small[child.slot] = 1.0
+                    continue
+                visit(child, inside or grows, False, scale)
+
+    visit(program.root, False, True, 1.0)
+    out = []
+    for s in (zero, small):
+        s = np.where(np.isfinite(s), s, 0.0)
+        if not any(np.array_equal(s, u) for u in out):
+            out.append(s)
+    return out
+
+
+def linear_slots(program: Program) -> list[int]:
+    """Constants the expression is jointly affine in, along its top sum (0.13.1).
+
+    Walks the root's chain of ``+``/``-``. A term that is a constant, or a
+    product (or quotient numerator) with one constant factor, contributes that
+    constant. Each term contributes at most one, so the set is jointly linear.
+    """
+    out: list[int] = []
+
+    def term(node: _Node) -> None:
+        if node.kind == "param":
+            out.append(node.slot)
+            return
+        if node.kind == "bin" and node.op in ("+", "-"):
+            term(node.children[0])
+            term(node.children[1])
+            return
+        if node.kind == "bin" and node.op == "*":
+            left, right = node.children
+            if left.kind == "param" and not right.has_param:
+                out.append(left.slot)
+            elif right.kind == "param" and not left.has_param:
+                out.append(right.slot)
+            elif left.kind == "param":
+                out.append(left.slot)
+            elif right.kind == "param":
+                out.append(right.slot)
+            return
+        if node.kind == "bin" and node.op == "/" and node.children[0].kind == "param":
+            out.append(node.children[0].slot)
+
+    term(program.root)
+    return sorted(set(out))
