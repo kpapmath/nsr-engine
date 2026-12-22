@@ -586,7 +586,7 @@ def cp_als(T: np.ndarray, mask: np.ndarray | None, rank: int, *, starts: int = 3
 
 def cp_refine(T: np.ndarray, mask: np.ndarray | None, result: CPResult, *, iterations: int,
               offset: bool = True, scale: np.ndarray | None = None,
-              counter: dict | None = None) -> CPResult:
+              counter: dict | None = None, method: str = "dense") -> CPResult:
     """Joint Gauss-Newton (trust-region) refinement of every CP factor (0.13.1).
 
     ALS converges slowly on nearly collinear factors ("swamps"); a joint
@@ -645,12 +645,18 @@ def cp_refine(T: np.ndarray, mask: np.ndarray | None, result: CPResult, *, itera
         return J if inv is None else J * inv[:, None]
 
     x0 = np.concatenate([A.ravel() for A in result.raw] + ([np.array([result.offset])] if offset else []))
-    try:
-        with np.errstate(all="ignore"):
-            fit = least_squares(fun, x0, jac=jac, method="trf", max_nfev=iterations, x_scale="jac",
-                                xtol=1e-15, ftol=1e-15, gtol=1e-15)
-    except (ValueError, np.linalg.LinAlgError):
-        return result
+    if method == "structured":
+        x, nfev = _structured_gn(x0, shapes, sizes, idx, target, inv, offset, iterations, counter, T.size)
+        if x is None:
+            return result
+        fit = type("Fit", (), dict(x=x, nfev=nfev))
+    else:
+        try:
+            with np.errstate(all="ignore"):
+                fit = least_squares(fun, x0, jac=jac, method="trf", max_nfev=iterations, x_scale="jac",
+                                    xtol=1e-15, ftol=1e-15, gtol=1e-15)
+        except (ValueError, np.linalg.LinAlgError):
+            return result
     if not np.isfinite(fit.x).all():
         return result
     factors, b = unpack(fit.x)
@@ -666,6 +672,97 @@ def cp_refine(T: np.ndarray, mask: np.ndarray | None, result: CPResult, *, itera
     units, weights, norm = gauge(factors, b)
     rms = float(np.sqrt(np.mean((model[mask] - T[mask]) ** 2)))
     return CPResult(units, weights, float(b), e, rms, norm, {}, result.sweeps, raw=factors)
+
+
+def _structured_gn(x0, shapes, sizes, idx, target, inv, offset, iterations, counter, n_cells):
+    """Levenberg-Marquardt on the CP normal equations without a dense Jacobian (0.13.2).
+
+    ``J^T J`` is assembled block by block from per-cell products of the other
+    modes' rows (``O(cells * rank^2)`` per block) and ``J^T r`` by bincount, so
+    memory is ``O(params^2)``, not ``O(cells * params)``. Each accepted or
+    rejected step costs one residual evaluation; stops after ``iterations``
+    evaluations or when the relative decrease stalls.
+    """
+    rank = shapes[0][1]
+    ndim = len(shapes)
+    P = sum(sizes) + int(offset)
+    starts = np.cumsum([0] + sizes)
+    w = np.ones(len(target)) if inv is None else inv
+    w2 = w * w
+
+    def unpack(x):
+        return [x[starts[m]:starts[m + 1]].reshape(shapes[m][0], rank) for m in range(ndim)], \
+            (x[-1] if offset else 0.0)
+
+    def residual(x):
+        factors, b = unpack(x)
+        parts = [A[i] for A, i in zip(factors, idx)]
+        counter["als_cells"] = counter.get("als_cells", 0) + n_cells
+        return parts, (np.prod(parts, axis=0).sum(1) + b - target)
+
+    def normal(parts, r):
+        others = [np.prod([parts[q] for q in range(ndim) if q != m], axis=0) for m in range(ndim)]
+        H = np.zeros((P, P))
+        g = np.zeros(P)
+        wr = w2 * r
+        for m in range(ndim):
+            n_m = shapes[m][0]
+            cols_m = idx[m][:, None] * rank + np.arange(rank)[None, :]       # (cells, rank)
+            g[starts[m]:starts[m + 1]] = np.bincount(cols_m.ravel(), (others[m] * wr[:, None]).ravel(),
+                                                     minlength=n_m * rank)
+            for q in range(m, ndim):
+                n_q = shapes[q][0]
+                cols_q = idx[q][:, None] * rank + np.arange(rank)[None, :]
+                flat = (cols_m[:, :, None] * (n_q * rank) + cols_q[:, None, :]).ravel()
+                vals = (others[m][:, :, None] * others[q][:, None, :] * w2[:, None, None]).ravel()
+                block = np.bincount(flat, vals, minlength=n_m * rank * n_q * rank).reshape(n_m * rank, n_q * rank)
+                H[starts[m]:starts[m + 1], starts[q]:starts[q + 1]] = block
+                if q != m:
+                    H[starts[q]:starts[q + 1], starts[m]:starts[m + 1]] = block.T
+            if offset:
+                col = np.bincount(cols_m.ravel(), (others[m] * w2[:, None]).ravel(), minlength=n_m * rank)
+                H[starts[m]:starts[m + 1], -1] = col
+                H[-1, starts[m]:starts[m + 1]] = col
+        if offset:
+            H[-1, -1] = w2.sum()
+            g[-1] = wr.sum()
+        counter["als_cells"] = counter.get("als_cells", 0) + n_cells * rank * rank
+        return H, g
+
+    x = np.array(x0, dtype=np.float64)
+    with np.errstate(all="ignore"):
+        parts, r = residual(x)
+        cost = float(np.sum((w * r) ** 2))
+        if not np.isfinite(cost):
+            return None, 1
+        lam, nfev = 1e-3, 1
+        H, g = normal(parts, r)
+        while nfev < iterations:
+            diag = np.diag(H).copy()
+            diag[diag <= 0] = 1.0
+            try:
+                step = np.linalg.solve(H + lam * np.diag(diag), -g)
+            except np.linalg.LinAlgError:
+                lam *= 10
+                nfev += 1
+                continue
+            trial = x + step
+            parts_t, r_t = residual(trial)
+            nfev += 1
+            new = float(np.sum((w * r_t) ** 2))
+            if np.isfinite(new) and new < cost:
+                stalled = cost - new <= 1e-15 * cost
+                x, cost, parts, r = trial, new, parts_t, r_t
+                lam = max(lam / 3, 1e-12)
+                if stalled or cost == 0.0:
+                    break
+                H, g = normal(parts, r)
+            else:
+                lam *= 4
+                if lam > 1e12:
+                    break
+    counter["refine_evaluations_structured"] = counter.get("refine_evaluations_structured", 0) + nfev
+    return x, nfev
 
 
 # ---------------------------------------------------------------------------
@@ -792,6 +889,57 @@ class Analysis:
     def errors_for(self, grouping, rank) -> float | None:
         return self.table.get((grouping, rank))
 
+    def y_table(self, config, seed: int = 0, cells=None, counter=None) -> dict:
+        """0.13.2: the Stage-1 table of the root ``y`` tensor (objective errors).
+
+        Computed lazily, one (grouping, rank) cell at a time; ``cells`` limits
+        it to some cells. Only needed when the main table is in log space.
+        """
+        table = self.cache.setdefault("y_table", {})
+        base = self.y_tensor
+        if base is None or self.support is None:
+            return table
+        cells = cells if cells is not None else [(g, r) for g in self.groupings
+                                                 for r in range(1, config.max_rank + 1)]
+        counter = counter if counter is not None else self.cache.setdefault("y_table_counter", {})
+        y = base.rows if base.rows is not None else None
+        for grouping, rank in cells:
+            if (grouping, rank) in table:
+                continue
+            G = group_tensor(base.values, self.variables, grouping)
+            M = group_tensor(base.mask, self.variables, grouping)
+            S = group_tensor(np.where(base.mask, base.scale, 1.0), self.variables, grouping) \
+                if base.scale is not None else None
+            try:
+                result = cp_als(np.where(M, G, 0.0), M, rank, starts=config.table_starts,
+                                iterations=config.table_iterations, lawson=0, seed=seed + rank,
+                                counter=counter, scale=S)
+            except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+                table[(grouping, rank)] = float("inf")
+                continue
+            full = ungroup_tensor(result.full(), self.support.shape, self.variables, grouping)
+            if y is not None:
+                d = self.cache.get("y_rows_scale")
+                with np.errstate(all="ignore"):
+                    diff = np.abs(self.support.at_rows(full) - y)
+                    err = float(np.max(diff / d)) if d is not None else float(np.max(diff))
+            else:
+                err = float(result.max_error)
+            table[(grouping, rank)] = err if np.isfinite(err) else float("inf")
+        return table
+
+    def log_evidence(self, config, seed: int = 0, counter=None):
+        """Best Stage-1 errors as relative errors: (ln-y table, y table at that cell)."""
+        if self.log_tensor is None or not self.table:
+            return None
+        cell, err = min(self.table.items(), key=lambda kv: kv[1])
+        if not math.isfinite(err):
+            return None
+        y_err = self.y_table(config, seed, cells=[cell], counter=counter).get(cell)
+        if y_err is None:
+            return None
+        return float(math.expm1(err)), float(y_err)
+
 
 def target_sign(y: np.ndarray) -> int:
     """+1 if every target is positive, -1 if every target is negative, else 0."""
@@ -909,11 +1057,21 @@ def analyze(arrays: Mapping[str, np.ndarray], y: np.ndarray, variables: Sequence
             # A screening fit: the table is a diagnostic and optional policy
             # input. The (grouping, rank) the policy picks is refitted with the
             # full ALS settings when first used.
-            result = cp_als(np.where(M, G, 0.0), M, rank, starts=config.table_starts,
-                            iterations=config.table_iterations, lawson=0,
-                            seed=seed + rank, error_fn=row_error, counter=counter,
-                            init=init, init_offset=None if previous is None else previous.offset,
-                            scale=S)
+            try:
+                result = cp_als(np.where(M, G, 0.0), M, rank, starts=config.table_starts,
+                                iterations=config.table_iterations, lawson=0,
+                                seed=seed + rank, error_fn=row_error, counter=counter,
+                                init=init, init_offset=None if previous is None else previous.offset,
+                                scale=S)
+            except (np.linalg.LinAlgError, FloatingPointError, ValueError) as err:
+                # 0.13.2: a numerical failure removes one table cell, not the fit.
+                failures = report.setdefault("numeric_failures", [])
+                failures.append(dict(grouping=[list(g) for g in grouping], rank=rank,
+                                     error=type(err).__name__))
+                previous = None
+                table[(grouping, rank)] = math.inf
+                entry[f"rank{rank}"] = dict(failed=type(err).__name__)
+                continue
             previous = result
             table[(grouping, rank)] = result.max_error
             if log_tensor is not None:
@@ -935,6 +1093,7 @@ def analyze(arrays: Mapping[str, np.ndarray], y: np.ndarray, variables: Sequence
         best = min(((e, g, r) for (g, r), e in table.items()), key=lambda v: v[0])
         key = "max_abs_log" if log_tensor is not None else "max_error"
         report["best"] = {"grouping": [list(g) for g in best[1]], "rank": best[2], key: best[0]}
+    cache["y_rows_scale"] = d_rows
     return Analysis(variables, support, log_tensor, y_tensor, parts, table, report, cache)
 
 

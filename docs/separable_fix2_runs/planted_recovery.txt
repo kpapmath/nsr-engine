@@ -1,0 +1,27 @@
+planted recovery 0.13.2: 0/5 [(1, '8.80e-02', 76), (2, '8.95e-02', 76), (3, '6.90e-02', 86), (4, '5.38e-02', 64), (5, '2.05e-01', 79)]
+F
+=================================== FAILURES ===================================
+______ test_full_options_recover_a_planted_rank3_target_within_100_nodes _______
+
+    @pytest.mark.slow
+    @pytest.mark.skipif(not __import__("os").environ.get("NSR_PLANTED_RECOVERY"),
+                        reason="long; set NSR_PLANTED_RECOVERY=1 to run")
+    def test_full_options_recover_a_planted_rank3_target_within_100_nodes():
+        import multiprocessing as mp
+        import os
+    
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+            os.environ.setdefault(name, "1")
+        with mp.get_context("spawn").Pool(min(4, len(RECOVERY_SEEDS_0132))) as pool:
+            results = pool.map(recovery_run_0132, RECOVERY_SEEDS_0132)
+        recovered = [r for r in results if r["E"] <= 1e-4]
+        print("planted recovery 0.13.2:", f"{len(recovered)}/{len(results)}",
+              [(r["seed"], f"{r['E']:.2e}", r["nodes"]) for r in results])
+>       assert recovered, results
+E       AssertionError: [{'seed': 1, 'E': 0.08802650921389055, 'nodes': 76, 'equation': '(0.044912861406897043*x1 + 0.58252209570348254)*(sqrt...n(x2)**4 + 3.42271760503708) - 0.7006436071458101)*sqrt(Abs(sin(0.79516529017737542*x1))) + 0.17117049761014816', ...}]
+E       assert []
+
+/Users/konstantinospapastamatiou/PycharmProjects/nsr-engine/tests/test_node_budget.py:365: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_node_budget.py::test_full_options_recover_a_planted_rank3_target_within_100_nodes
+1 failed, 16 deselected in 5935.97s (1:38:55)

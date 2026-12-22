@@ -32,7 +32,9 @@ decision and mask is stored in the trace, so replay is exact.
 
 from __future__ import annotations
 
+import hashlib
 import math
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -77,13 +79,15 @@ class SampleInfo:
     child_losses: list = field(default_factory=list)
     log_child_loss: float | None = None
     child_search: list = field(default_factory=list)  # per searched child: losses, selection
+    projected_nodes: int | None = None                # 0.13.2 node-aware budgets
+    vp_slots: list = field(default_factory=list)      # 0.13.2: outer C0, C_r slots per separation
 
 
 def _copy_info(info: SampleInfo) -> SampleInfo:
     return SampleInfo(list(info.decompositions), dict(info.theta_hints), info.domain_masked,
                       info.domain_unavoidable, info.log_root, info.log_sign, list(info.separations),
                       list(info.linear_slots), list(info.child_losses), info.log_child_loss,
-                      list(info.child_search))
+                      list(info.child_search), info.projected_nodes, list(info.vp_slots))
 
 
 def _copy_builder(builder):
@@ -172,6 +176,8 @@ class SeparationEnv:
         self.cp_cache = dict(analysis.cache) if analysis is not None else {}
         self.child_cache: dict = {}     # (target, group, budget) -> best (loss, tokens, theta)
         self.resolve_cache: dict = {}   # identical span-constrained re-solves (resolve_cache)
+        self.selected_prefixes: set = set()   # 0.13.2: prefix + selected child (no-repeat offers)
+        self.offer_rng = np.random.default_rng([seed, 31])   # 0.13.2: cache offer rate
         self.grouping_cache: dict = {}
         self.counter = counter if counter is not None else {}
         self.oracle = None
@@ -212,6 +218,7 @@ class Environment:
     separation: SeparationEnv | None = None
     z_center: np.ndarray | None = None
     z_scale: np.ndarray | None = None
+    max_nodes: int | None = None              # exported-node cap (node-aware budgets)
 
 
 def _summary_vector(target: np.ndarray | None, parent: np.ndarray, z: np.ndarray):
@@ -344,10 +351,15 @@ def _layout_needs(rank, groups):
     return fixed, consts, op_depth, child_depth
 
 
-def _feasible(rank, groups, avail, free, depth, limit, min_room=1):
+def _feasible(rank, groups, avail, free, depth, limit, min_room=1, node_avail=None, min_nodes=1):
     fixed, consts, op_depth, child_depth = _layout_needs(rank, groups)
-    return (fixed + rank * groups * min_room <= avail and consts <= free
-            and depth + op_depth < limit and depth + child_depth <= limit)
+    ok = (fixed + rank * groups * min_room <= avail and consts <= free
+          and depth + op_depth < limit and depth + child_depth <= limit)
+    if ok and node_avail is not None:
+        from nsr_engine.node_cost import layout_node_cost
+
+        ok = layout_node_cost(rank, groups) + rank * groups * min_nodes <= node_avail
+    return ok
 
 
 @dataclass(eq=False)
@@ -364,6 +376,7 @@ class Slot:
     sep: object = None                 # separation state (heads, children, emits)
     child: int = -1                    # child index within a separation
     is_root: bool = False
+    ctx: tuple | None = None           # export context (parent token, arg) for node costs
 
     @property
     def need(self) -> int:
@@ -399,6 +412,9 @@ class SepState:
     coefficients: dict = field(default_factory=dict)
     error: float | None = None
     failed: set = field(default_factory=set)         # ranks with a failed child (fallback)
+    node_avail: int | None = None                    # exported-node room (node-aware budgets)
+    node_starts: dict = field(default_factory=dict)  # child -> projected nodes at its start
+    node_ctx: tuple = (None, 0, 0)                   # (parent token, arg, parent arity) of the slot
 
 
 class GuidedPolicy(PrefixPolicy):
@@ -418,11 +434,19 @@ class GuidedPolicy(PrefixPolicy):
             ops = [op for op in decomposition.operators if op in binary_ops]
             self.decomp_actions = [(op, s) for op in ops for s in decomposition.splits]
         n_new = 0
+        self.log_evidence = None
         if self.separation is not None:
             base = len(lib.vocab) + len(self.decomp_actions)
             if self.separation.log_root:
                 self.log_action = base + n_new
                 n_new += 1
+                if getattr(self.separation, "log_evidence", False):
+                    # 0.13.2: the LOG logit sees the best Stage-1 errors in ln y
+                    # and in y (zero-initialized: no effect until trained).
+                    self.log_evidence = nn.Linear(3, 1)
+                    nn.init.zeros_(self.log_evidence.weight)
+                    nn.init.zeros_(self.log_evidence.bias)
+                    self.register_buffer("log_evidence_x", torch.zeros(3), persistent=False)
             if self.separation.separate:
                 self.sep_action = base + n_new
                 n_new += 1
@@ -475,21 +499,32 @@ class GuidedPolicy(PrefixPolicy):
                 self.register_buffer("feature_lookup", lookup, persistent=False)
 
     # -- helpers ------------------------------------------------------------
-    def restart_heads(self, seed: int) -> None:
-        """Re-initialize the separation heads and the LOG/SEPARATE logits (collapse guard)."""
+    HEAD_MODULES = {"rank": ("rank_head", "rank_aux"), "grouping": ("group_query", "group_phi", "group_aux"),
+                    "budget": ("split_head",)}
+
+    def restart_heads(self, seed: int, heads=None) -> None:
+        """Re-initialize separation heads (collapse guard).
+
+        ``heads`` (0.13.2) names the heads to restart: ``rank``, ``grouping``,
+        ``budget``, ``log``, ``separate``; ``None`` restarts all of them (0.13.1).
+        """
         if self.separation is None:
             return
+        names = set(heads) if heads is not None else {"rank", "grouping", "budget", "log", "separate"}
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
-            for name in ("rank_head", "rank_aux", "group_query", "group_phi", "group_aux", "split_head"):
-                module = getattr(self, name, None)
-                if module is not None:
-                    module.reset_parameters()
+            for head, modules in self.HEAD_MODULES.items():
+                if head not in names:
+                    continue
+                for name in modules:
+                    module = getattr(self, name, None)
+                    if module is not None:
+                        module.reset_parameters()
             proj = self.controller.proj
             bound = 1.0 / math.sqrt(proj.in_features)
             with torch.no_grad():
-                for action in (self.log_action, self.sep_action):
-                    if action is not None:
+                for head, action in (("log", self.log_action), ("separate", self.sep_action)):
+                    if action is not None and head in names:
                         proj.weight[action].uniform_(-bound, bound)
                         proj.bias[action].uniform_(-bound, bound)
 
@@ -511,6 +546,10 @@ class GuidedPolicy(PrefixPolicy):
             logits = gru.proj(hidden)
             if context is not None:
                 logits = logits + self.bias_controller(context)
+            if self.log_evidence is not None:
+                bias = self.log_evidence(self.log_evidence_x)
+                logits = logits.index_add(1, torch.tensor([self.log_action]),
+                                          bias.expand(len(logits), 1))
             return logits, hidden
         upper, parent, argument, budget = extras
         if self.hierarchical:
@@ -583,6 +622,7 @@ class GuidedPolicy(PrefixPolicy):
             prev.append(torch.full((size,), self.controller_start, device=device))
         entropy = {name: torch.zeros(size, device=device) for name in names}
         total = torch.zeros(size, device=device)
+        head_total = torch.zeros(size, device=device)     # rank, grouping and split heads
         decisions = []
         n_feat = len(self.feature_ids)
         defer = self.defer
@@ -616,6 +656,28 @@ class GuidedPolicy(PrefixPolicy):
         min_room = 1
         if trace is None and cfg is not None and cfg.min_child_room > 0 and max_len:
             min_room = max(1, math.ceil(cfg.min_child_room * max_len))
+        # Node-aware budgets (0.13.2): a running projection of exported nodes.
+        node_on = bool(trace is None and cfg is not None and cfg.node_budget and env is not None
+                       and env.max_nodes)
+        if node_on:
+            from nsr_engine.node_cost import NodeCosts, layout_node_cost, partial_nodes
+
+            nc = NodeCosts(self.lib.vocab[:len(self.arity)], self.arity, env.pow_domain)
+            max_nodes = int(env.max_nodes)
+            min_leaf = nc.min_leaf
+            min_nodes = max(min_leaf, math.ceil(cfg.min_child_room * max_nodes)) \
+                if cfg.min_child_room > 0 else min_leaf
+            nodes = [0] * size
+            node_regions = [{} for _ in range(size)]
+            frames = [[] for _ in range(size)]   # open policy subtrees: [start nodes, has feature, open args]
+            # The projection is made exact by an export of the partial tree each
+            # time it grows by this many nodes, and when a separation child ends.
+            node_stride = max(1, max_nodes // 8)
+            next_check = [node_stride] * size
+            is_feature = [tok in set(self.feature_names) for tok in self.lib.vocab[:len(self.arity)]]
+            n_vocab = len(self.arity)        # output tokens (the start token excluded)
+            star = self.lib.token_to_id.get("*")
+            node_counter = sep_env.counter if sep_env is not None else {}
         clones: dict = {}      # clone row -> Clone
         searches: dict = {}    # waiting parent row -> Search
         pending_forks: list = []
@@ -628,6 +690,98 @@ class GuidedPolicy(PrefixPolicy):
             for r in slot_regions:
                 pending = sum(e.need for e in stacks[i] if r in e.regions)
                 slack = min(slack, regions[i][r] - len(trees[i]) - pending)
+            return slack
+
+        def ctx_of(entry):
+            if entry.ctx is not None:
+                return entry.ctx
+            return (entry.parent, entry.arg) if 0 <= entry.parent < n_vocab else (None, 0)
+
+        def near_limit(i):
+            """Whether the row's node room is within two correction strides of a limit."""
+            regions_i = stacks[i][-1].regions if stacks[i] else ()
+            return node_slack_of(i, regions_i) <= 2 * node_stride
+
+        def correct_child(i, sep, j):
+            if not node_on:
+                return
+            # Exact counts only matter near a limit; far from it the
+            # projection's error cannot reach the cap before the next check.
+            if near_limit(i):
+                correct_nodes(i)
+            else:
+                next_check[i] = nodes[i] + node_stride
+
+        def correct_nodes(i):
+            """Make the running node count exact for the tree sampled so far.
+
+            The tree is exported with every slot still to be sampled as a
+            placeholder symbol; the count minus the placeholders replaces the
+            projection, so what is left gets exactly the room that is left.
+            """
+            if not node_on:
+                return
+            completion, holes = list(trees[i]), 0
+            for e in reversed(stacks[i]):
+                if e.level == EMIT:
+                    completion += list(e.tokens)
+                else:
+                    completion.append(f"_q{holes}")
+                    holes += 1
+            exact = partial_nodes(tuple(completion), tuple(env.arrays), env.pow_domain)
+            if exact is None:
+                return
+            node_counter["node_corrections"] = node_counter.get("node_corrections", 0) + 1
+            delta = exact - nodes[i]
+            node_counter["node_correction_sum"] = node_counter.get("node_correction_sum", 0) + delta
+            nodes[i] = exact
+            for f in frames[i]:
+                f[0] = max(0, f[0] + delta)
+            next_check[i] = exact + node_stride
+
+        def log_nodes(sign, pctx):
+            """Exported nodes of the LOG prefix (``exp`` or ``neg exp``) in context."""
+            total, parent = 0, pctx
+            for token in LOG_PREFIX.get(sign, ()):
+                t = self.lib.token_to_id.get(token)
+                if t is None:
+                    total += 1
+                    parent = (None, 0)
+                    continue
+                total += nc.cost(t, *parent)
+                parent = (t, 0)
+            return total
+
+        def node_token(i, t, ctx):
+            """Add token ``t``'s exported cost; a finished subtree without any
+            feature exports as one number, so it counts as one node."""
+            before = nodes[i]
+            nodes[i] += nc.cost(t, *ctx)
+            if self.arity[t]:
+                frames[i].append([before, is_feature[t], self.arity[t]])
+            else:
+                has_var = is_feature[t]
+                while frames[i]:
+                    f = frames[i][-1]
+                    f[1] = f[1] or has_var
+                    f[2] -= 1
+                    if f[2] > 0:
+                        break
+                    frames[i].pop()
+                    has_var = f[1]
+                    if not has_var:
+                        nodes[i] = f[0] + 1
+
+        def node_need(e):
+            # The cheapest leaf in the slot's context (a leaf under "-" exports larger).
+            return 0 if e.level == EMIT else nc.leaf(*ctx_of(e))
+
+        def node_slack_of(i, slot_regions):
+            slack = max_nodes - nodes[i] - sum(node_need(e) for e in stacks[i])
+            for r in slot_regions:
+                if r in node_regions[i]:
+                    pending = sum(node_need(e) for e in stacks[i] if r in e.regions)
+                    slack = min(slack, node_regions[i][r] - nodes[i] - pending)
             return slack
 
         def free_of(i):
@@ -703,6 +857,7 @@ class GuidedPolicy(PrefixPolicy):
                 last = len(sep.children) - 1
                 sep.ends.setdefault(last, len(trees[i]))
                 _finish_child(sep, last, trees[i], infos[i], sep_env, env)
+                correct_child(i, sep, last)
                 _finalize_separation(sep, trees[i], infos[i], sep_env)
 
         def resolve_child(i):
@@ -716,7 +871,10 @@ class GuidedPolicy(PrefixPolicy):
             if j > 0:
                 sep.ends.setdefault(j - 1, len(trees[i]))
                 _finish_child(sep, j - 1, trees[i], infos[i], sep_env, env)
+                correct_child(i, sep, j - 1)
             sep.starts[j] = len(trees[i])
+            if node_on:
+                sep.node_starts[j] = nodes[i]
             r, g = sep.children[j]
             column = sep.raw[g][:, r]
             from nsr_engine.separable import unit_column
@@ -738,6 +896,20 @@ class GuidedPolicy(PrefixPolicy):
             if key is not None and cfg.child_cache_offer:
                 offered = [list(item[1]) for item in sep_env.child_cache.get(key, [])
                            [:cfg.child_cache_offer]]
+                counter = sep_env.counter
+                if offered and cfg.child_cache_offer_prob < 1:
+                    # 0.13.2: offer cached children only at this rate (own generator,
+                    # so the policy's sampling stream is unchanged).
+                    if sep_env.offer_rng.random() >= cfg.child_cache_offer_prob:
+                        counter["child_cache_skipped"] = counter.get("child_cache_skipped", 0) + len(offered)
+                        offered = []
+                if offered and cfg.child_cache_no_repeat:
+                    # Never re-force a cached child where this prefix with it was
+                    # already selected (it would rebuild an evaluated structure).
+                    kept = [t for t in offered if _prefix_hash(trees[i], t) not in sep_env.selected_prefixes]
+                    counter["child_cache_duplicates"] = counter.get("child_cache_duplicates", 0) + len(offered) - len(kept)
+                    offered = kept
+                counter["child_cache_offers"] = counter.get("child_cache_offers", 0) + len(offered)
             rows = []
             for k in range(cfg.child_samples + len(offered)):
                 c = n_rows[0]
@@ -752,6 +924,11 @@ class GuidedPolicy(PrefixPolicy):
                 if builders is not None:
                     builders.append(_copy_builder(builders[i]))
                 depth_limits.append(depth_limits[i])
+                if node_on:
+                    nodes.append(nodes[i])
+                    node_regions.append(dict(node_regions[i]))
+                    frames.append([list(f) for f in frames[i]])
+                    next_check.append(next_check[i])
                 pending_decomp.append(dict(pending_decomp[i]))
                 open_seps.append(list(open_seps[i]))
                 queue = offered[k - cfg.child_samples] if k >= cfg.child_samples else None
@@ -771,6 +948,7 @@ class GuidedPolicy(PrefixPolicy):
                 last = len(sep.children) - 1
                 sep.ends.setdefault(last, len(trees[i]))
                 _finish_child(sep, last, trees[i], infos[i], sep_env, env)
+                correct_child(i, sep, last)
                 _finalize_separation(sep, trees[i], infos[i], sep_env)
             c.done, c.stack = True, stacks[i]
             stacks[i] = []
@@ -799,24 +977,40 @@ class GuidedPolicy(PrefixPolicy):
                 fits.append(_search_fit(tokens, support, values, sep_env, env, offset,
                                         infos[c].theta_hints, extra))
                 lengths.append(len(tokens))
-            order = sorted(range(len(fits)), key=lambda k: (fits[k][2] if math.isfinite(fits[k][2])
-                                                             else math.inf, lengths[k], k))
-            win = order[0]
+            selection = None
+            if (tuple(cfg.child_select) != ("loss",) or cfg.child_constant_guard > 0
+                    or cfg.child_dedupe):
+                fits, selection = _select_child(fits, [tuple(trees[c][search.start:]) for c in search.rows],
+                                                lengths, support, values, sep_env, env)
+                win = selection["selected"]
+            else:
+                order = sorted(range(len(fits)), key=lambda k: (fits[k][2] if math.isfinite(fits[k][2])
+                                                                 else math.inf, lengths[k], k))
+                win = order[0]
             w = search.rows[win]
             trees[i], used[i], infos[i] = trees[w], used[w], infos[w]
             targets[i], conds[i], regions[i] = targets[w], conds[w], regions[w]
             if builders is not None:
                 builders[i] = builders[w]
             pending_decomp[i] = pending_decomp[w]
+            if node_on:
+                nodes[i], node_regions[i], frames[i] = nodes[w], node_regions[w], frames[w]
+                next_check[i] = next_check[w]
             stacks[i] = list(clones[w].stack)
             sep.ends[j] = len(trees[i])
             pred, theta, loss, detail = fits[win]
+            pair = None
+            if cfg.child_cache_no_repeat:
+                pair = _prefix_hash(trees[i][:search.start], trees[i][search.start:])
+                sep_env.selected_prefixes.add(pair)
             _finish_child(sep, j, trees[i], infos[i], sep_env, env, fit=(pred, theta, loss))
+            correct_child(i, sep, j)
             infos[i].child_search.append(dict(
                 child=j, group=list(sep.grouping[g]), budget=search.budget,
                 losses=[float(f[2]) for f in fits], selected=win, forced=list(search.forced),
                 tokens=lengths, r2=detail.get("r2"), max_error=detail.get("max_error"),
-                scale=detail.get("scale")))
+                scale=detail.get("scale"), **({} if selection is None else dict(selection=selection)),
+                **({} if pair is None else dict(pair=pair))))
             for k, c in enumerate(search.rows):
                 records.append((c, i, float(fits[k][2]), search.depth, len(sep.grouping[g]), k == win))
             if search.key is not None and cfg.child_cache_size:
@@ -840,8 +1034,11 @@ class GuidedPolicy(PrefixPolicy):
             if oracle is not None and set(v for g in oracle[1] for v in g) != set(variables):
                 oracle = None
             if entry.level == RANK:
-                feasible = [_feasible(r, 2, sep.avail, sep.free, depth, limit, min_room)
+                feasible = [_feasible(r, 2, sep.avail, sep.free, depth, limit, min_room, *node_args(sep))
                             for r in range(1, s.max_rank + 1)]
+                if node_on:
+                    count_node_binds(feasible, [_feasible(r, 2, sep.avail, sep.free, depth, limit, min_room)
+                                                for r in range(1, s.max_rank + 1)])
                 if min_room > 1:
                     count_binds(feasible, [_feasible(r, 2, sep.avail, sep.free, depth, limit)
                                            for r in range(1, s.max_rank + 1)])
@@ -852,7 +1049,7 @@ class GuidedPolicy(PrefixPolicy):
                 table = _table_for(sep, sep_env)
                 if table is not None and s.analysis_conditioning:
                     for r in range(1, s.max_rank + 1):
-                        errs = [e for (g, rr), e in table.items() if rr == r]
+                        errs = [e for (g, rr), e in table.items() if rr == r and math.isfinite(e)]
                         if errs:
                             aux[r - 1] = (_error_feature(min(errs)), 1.0)
                 return mask, aux, None
@@ -868,7 +1065,7 @@ class GuidedPolicy(PrefixPolicy):
                 loose = [False] * G
                 for c, part in enumerate(parts[:G]):
                     feasible[c] = _feasible(sep.rank, len(part), sep.avail, sep.free, depth, limit,
-                                            min_room)
+                                            min_room, *node_args(sep))
                     if min_room > 1:
                         loose[c] = _feasible(sep.rank, len(part), sep.avail, sep.free, depth, limit)
                     mask[c] = feasible[c] and (oracle is None or part == oracle[1])
@@ -876,23 +1073,42 @@ class GuidedPolicy(PrefixPolicy):
                         for v in group:
                             cand[c, k, index[v]] = 1.0 / len(group)
                     err = table.get((part, sep.rank)) if table is not None else None
-                    if err is not None and s.analysis_conditioning:
+                    if err is not None and math.isfinite(err) and s.analysis_conditioning:
                         aux[c, 0], aux[c, 1] = _error_feature(err), 1.0
                     aux[c, 2] = len(part) / len(variables)
                 if min_room > 1:
                     count_binds(feasible, loose)
+                if node_on:
+                    count_node_binds(feasible, [_feasible(sep.rank, len(p), sep.avail, sep.free, depth,
+                                                          limit, min_room) for p in parts[:G]]
+                                     + [False] * (G - len(parts[:G])))
                 if not any(mask):
                     mask = feasible
                 return mask, aux, cand
-            if min_room > 1:
+            if min_room > 1 or node_on:
                 fixed = _layout_needs(sep.rank, len(sep.grouping))[0]
                 n_children = sep.rank * len(sep.grouping)
                 mask = [math.floor(v * (sep.avail - fixed)) >= n_children * min_room
                         for v in s.budget_splits]
-                count_binds(mask, [True] * len(mask))
+                if min_room > 1:
+                    count_binds(mask, [True] * len(mask))
+                if node_on:
+                    skel = layout_node_cost(sep.rank, len(sep.grouping), *sep.node_ctx, env.pow_domain)
+                    loose = list(mask)
+                    mask = [ok and math.floor(v * (sep.node_avail - skel)) >= n_children * min_nodes
+                            for ok, v in zip(mask, s.budget_splits)]
+                    count_node_binds(mask, loose)
                 if any(mask):
                     return mask, None, None
             return [True] * len(s.budget_splits), None, None
+
+        def node_args(sep):
+            return (sep.node_avail, min_nodes) if node_on else ()
+
+        def count_node_binds(feasible, loose):
+            node_counter["node_decisions"] = node_counter.get("node_decisions", 0) + 1
+            if any(a != b for a, b in zip(feasible, loose)):
+                node_counter["node_binds"] = node_counter.get("node_binds", 0) + 1
 
         def count_binds(feasible, loose):
             counter = sep_env.counter
@@ -929,11 +1145,21 @@ class GuidedPolicy(PrefixPolicy):
             sep.raw = [np.array(A) for A in result.raw]
             sep.offset = result.offset
             sep.error = result.max_error
+            if result.normalization.get("failed"):
+                sep.failed.update(range(sep.rank))
             items = []
             position = len(trees[i])
             pending_tokens: list = []
             child = 0
             spent = 0
+            if node_on:
+                skel = layout_node_cost(sep.rank, k, *sep.node_ctx, env.pow_domain)
+                nodes[i] += skel
+                node_base = nodes[i]
+                node_room = max(n_children * min_leaf, int(math.floor(sep.split * (sep.node_avail - skel))))
+                node_budgets = [node_room // n_children + (c < node_room % n_children)
+                                for c in range(n_children)]
+                node_spent = 0
             for item in seq:
                 if item[0] == "tok":
                     pending_tokens.append(item[1])
@@ -951,11 +1177,19 @@ class GuidedPolicy(PrefixPolicy):
                     # Each child may use what is left of the room, keeping
                     # the minimum for every later child.
                     regions[i][region] = position + room - min_room * (n_children - 1 - child)
+                ctx = None
+                if node_on:
+                    node_spent += node_budgets[child]
+                    node_regions[i][region] = node_base + node_spent
+                    if greedy:
+                        node_regions[i][region] = node_base + node_room - min_nodes * (n_children - 1 - child)
+                    # A child is an argument of the skeleton's product.
+                    ctx = (star, 0 if g < k - 1 else 1) if star is not None and k > 1 else (None, 0)
                 conds[i].append(None)
                 targets[i].append(None)
                 items.append(Slot(start, 0, entry.depth + rel, CONTROLLER if self.hierarchical else DECODER,
                                   entry.regions + (region,), len(conds[i]) - 1, len(targets[i]) - 1,
-                                  variables=frozenset(sep.grouping[g]), sep=sep, child=child))
+                                  variables=frozenset(sep.grouping[g]), sep=sep, child=child, ctx=ctx))
                 sep.children.append((r, g))
                 child += 1
             sep.base = len(stacks[i])
@@ -1018,6 +1252,22 @@ class GuidedPolicy(PrefixPolicy):
                             a <= slack and (not a or depth < limit) and c <= free
                             for a, c in zip(self.arity, self.cost)
                         ]
+                        if node_on:
+                            node_slack = node_slack_of(i, slot_regions)
+                            pctx = ctx_of(entry)
+                            loose = allowed
+                            own = nc.leaf(*pctx)
+                            allowed = [ok and nc.cost(t, *pctx) + sum(nc.leaf(t, k) for k in range(a)) - own
+                                       <= node_slack for t, (ok, a) in enumerate(zip(allowed, self.arity))]
+                            if allowed != loose:
+                                node_counter["node_masked_steps"] = node_counter.get("node_masked_steps", 0) + 1
+                            if not any(allowed):
+                                # The sample is already past the node cap (SymPy
+                                # rewrote it larger than projected): close it as
+                                # fast as possible, with leaves, and report it.
+                                leaves = [ok and not a for ok, a in zip(loose, self.arity)]
+                                allowed = leaves if any(leaves) else loose
+                                node_counter["node_overruns"] = node_counter.get("node_overruns", 0) + 1
                         if env is not None and env.feature_forbidden is not None:
                             allowed = [ok and not bad for ok, bad in zip(allowed, env.feature_forbidden)]
                         if entry.variables is not None:
@@ -1030,18 +1280,25 @@ class GuidedPolicy(PrefixPolicy):
                                 for op, _ in self.decomp_actions:
                                     ok = bool(target is not None and slack >= 2 and depth < limit
                                               and (op != "/" or (np.abs(target.values) > 1e-9).all()))
+                                    if ok and node_on:
+                                        ok = (nc.cost(self.lib.token_to_id[op], *pctx) + min_leaf
+                                              <= node_slack)
                                     allowed.append(ok)
                             if self.log_action is not None:
                                 # exp (or neg exp) plus a child: the root prefix
                                 # length in tokens and depth.
                                 k = len(LOG_PREFIX.get(sep_env.log_sign, ())) if sep_env else 0
-                                allowed.append(bool(entry.is_root and target is not None and k
-                                                    and slack >= k and depth + k - 1 < limit))
+                                ok = bool(entry.is_root and target is not None and k
+                                          and slack >= k and depth + k - 1 < limit)
+                                if ok and node_on:
+                                    ok = log_nodes(sep_env.log_sign, pctx) <= node_slack
+                                allowed.append(ok)
                             if self.sep_action is not None:
                                 tensor = tensor_of(target)
                                 ok = (tensor is not None and len(tensor.variables) >= 2
                                       and (self.separation.nested or entry.sep is None)
-                                      and _feasible(1, 2, slack + 1, free, depth, limit, min_room))
+                                      and _feasible(1, 2, slack + 1, free, depth, limit, min_room,
+                                                    *((node_slack + min_leaf, min_nodes) if node_on else ())))
                                 allowed.append(bool(ok))
                         elif builders is not None:
                             leaves = [k for k, ok in enumerate(allowed) if ok and not self.arity[k]]
@@ -1129,6 +1386,7 @@ class GuidedPolicy(PrefixPolicy):
                 states = [torch.cat((st, st[src])) for st in states]
                 prev = [torch.cat((pv, pv[src])) for pv in prev]
                 total = torch.cat((total, torch.zeros(len(rows), device=device)))
+                head_total = torch.cat((head_total, torch.zeros(len(rows), device=device)))
                 entropy = {k: torch.cat((v, torch.zeros(len(rows), device=device)))
                            for k, v in entropy.items()}
                 if trace is None:
@@ -1141,6 +1399,7 @@ class GuidedPolicy(PrefixPolicy):
                 states = [st.index_copy(0, rows, st[win]) for st in states]
                 prev = [pv.index_copy(0, rows, pv[win]) for pv in prev]
                 total = total.index_add(0, rows, total[win])
+                head_total = head_total.index_add(0, rows, head_total[win])
                 entropy = {k: v.index_add(0, rows, v[win]) for k, v in entropy.items()}
                 if trace is None:
                     decisions.append(group)
@@ -1201,12 +1460,23 @@ class GuidedPolicy(PrefixPolicy):
                         conds[i].append(_summary_vector(logy, targets[i][target_id].values, support.z))
                         root_tensor = sep_env.analysis.log_tensor if sep_env.analysis is not None else None
                         targets[i].append(Target(logy, support, tensor=root_tensor or False, log=True))
+                        log_ctx = None
+                        if node_on:
+                            nodes[i] += log_nodes(sign, ctx_of(entry))
+                            last = self.lib.token_to_id.get(LOG_PREFIX[sign][-1])
+                            log_ctx = (last, 0) if last is not None else (None, 0)
                         stacks[i].append(Slot(parent, 0, depth + len(LOG_PREFIX[sign]), CONTROLLER,
-                                              slot_regions, len(conds[i]) - 1, len(targets[i]) - 1))
+                                              slot_regions, len(conds[i]) - 1, len(targets[i]) - 1,
+                                              ctx=log_ctx))
                     elif level and action == self.sep_action:
                         target = targets[i][target_id]
                         sep = SepState(entry, target, tensor_of(target),
                                        avail=slack_of(i, slot_regions), free=free_of(i))
+                        if node_on:
+                            sep.node_avail = node_slack_of(i, slot_regions)
+                            pt, pa = ctx_of(entry)
+                            sep.node_ctx = ((self.lib.vocab[pt], pa, int(self.arity[pt]))
+                                            if pt is not None else (None, 0, 0))
                         stacks[i].append(Slot(parent, arg, depth, RANK, slot_regions, cond_id,
                                               target_id, sep=sep))
                     elif level and action > defer:
@@ -1216,6 +1486,11 @@ class GuidedPolicy(PrefixPolicy):
                         first_budget = min(max(1, round(split * slack)), slack - 1)
                         region = len(regions[i])
                         regions[i][region] = len(trees[i]) + 1 + first_budget
+                        if node_on:
+                            node_token(i, token, ctx_of(entry))
+                            nslack = node_slack_of(i, slot_regions) - min_leaf
+                            first_nodes = min(max(min_leaf, round(split * nslack)), nslack - min_leaf)
+                            node_regions[i][region] = nodes[i] + first_nodes
                         first_start = len(trees[i]) + 1
                         trees[i].append(op)
                         if builders is not None:
@@ -1231,6 +1506,8 @@ class GuidedPolicy(PrefixPolicy):
                         pending_decomp[i][id(second)] = (op, targets[i][target_id], first_start,
                                                          len(conds[i]) - 1, len(targets[i]) - 1)
                     else:
+                        if node_on:
+                            node_token(i, action, ctx_of(entry))
                         trees[i].append(self.lib.vocab[action])
                         if builders is not None:
                             builders[i].push(self.lib.vocab[action])
@@ -1241,6 +1518,11 @@ class GuidedPolicy(PrefixPolicy):
                                                   variables=entry.variables, sep=entry.sep))
                     if sep_env is not None:
                         drain(i)
+                    if node_on and nodes[i] >= next_check[i] and i < len(nodes):
+                        if near_limit(i):
+                            correct_nodes(i)
+                        else:
+                            next_check[i] = nodes[i] + node_stride
             assert group.action is not None
             ctrl_action = group.action
             if head:
@@ -1248,6 +1530,8 @@ class GuidedPolicy(PrefixPolicy):
             prev[level] = prev[level].index_copy(0, rows, ctrl_action)
             chosen = logp.gather(1, group.action[:, None]).flatten()
             total = total.index_add(0, rows, chosen)
+            if head:
+                head_total = head_total.index_add(0, rows, chosen)
             name = names[level]
             entropy[name] = entropy[name].index_add(0, rows, -(probs * logp).sum(1))
             if self.separation is not None and level:
@@ -1258,7 +1542,8 @@ class GuidedPolicy(PrefixPolicy):
 
         extra = None
         if self.separation is not None:
-            extra = dict(head_entropy={k: v[0] / v[1] for k, v in head_stats.items() if v[1]})
+            extra = dict(head_entropy={k: v[0] / v[1] for k, v in head_stats.items() if v[1]},
+                         head_log_prob=head_total[:size])
         if len(total) > size:
             extra = extra if extra is not None else {}
             extra["clone_log_prob"] = total[size:]
@@ -1270,6 +1555,9 @@ class GuidedPolicy(PrefixPolicy):
             if sep_env is not None:
                 for i in range(size):
                     _log_child_fit(trees[i], infos[i], targets[i], sep_env, env)
+            if node_on:
+                for i in range(size):
+                    infos[i].projected_nodes = nodes[i]
             env.infos = infos[:size]
             env.child_records = records
         return Trace(list(map(tuple, trees[:size])), decisions, total, entropy, extra)
@@ -1307,6 +1595,20 @@ def _standardize_points(env, arrays):
     return np.nan_to_num(z)
 
 
+def set_log_evidence(policy, analysis, config, seed=0, counter=None):
+    """Fill the LOG evidence input from Stage 1 (0.13.2); returns the errors."""
+    if policy.log_evidence is None or analysis is None:
+        return None
+    evidence = analysis.log_evidence(config, seed, counter)
+    if evidence is None:
+        return None
+    log_err, y_err = evidence
+    x = torch.tensor([_error_feature(log_err), _error_feature(y_err),
+                      float(np.tanh(math.log10(max(y_err, 1e-12) / max(log_err, 1e-12))))])
+    policy.log_evidence_x.copy_(x)
+    return dict(log_relative=log_err, y_relative=y_err)
+
+
 def _error_feature(err: float) -> float:
     """Map a maximum absolute log error to [0, ~1]: larger means more separable."""
     return float(-math.log10(max(err, 1e-8)) / 8.0)
@@ -1341,9 +1643,16 @@ def _target_tensor(target: Target, sep_env: SeparationEnv):
 
 def _table_for(sep, sep_env):
     analysis = sep_env.analysis
-    if analysis is None or sep.tensor is not analysis.table_tensor:
+    if analysis is None:
         return None
-    return analysis.table
+    if sep.tensor is analysis.table_tensor:
+        return analysis.table
+    if (sep_env.config.log_evidence and analysis.log_tensor is not None
+            and sep.tensor is analysis.y_tensor):
+        # 0.13.2: a root-y separation under sign-definite targets: the y-space
+        # table, computed once per fit when first needed.
+        return analysis.y_table(sep_env.config, sep_env.seed, counter=sep_env.counter)
+    return None
 
 
 def _grouped_scale(tensor, grouping):
@@ -1369,16 +1678,65 @@ def _decompose(sep: SepState, sep_env: SeparationEnv):
     G = group_tensor(np.where(tensor.mask, tensor.values, 0.0), variables, sep.grouping)
     M = group_tensor(tensor.mask, variables, sep.grouping)
     counter: dict = {}
-    result = cp_als(G, M, sep.rank, starts=c.als_starts, iterations=c.als_iterations,
-                    lawson=c.lawson_iterations, seed=sep_env.seed + sep.rank, counter=counter,
-                    scale=_grouped_scale(tensor, sep.grouping))
+    try:
+        result = cp_als(G, M, sep.rank, starts=c.als_starts, iterations=c.als_iterations,
+                        lawson=c.lawson_iterations, seed=sep_env.seed + sep.rank, counter=counter,
+                        scale=_grouped_scale(tensor, sep.grouping))
+        if not (np.isfinite(result.offset) and all(np.isfinite(A).all() for A in result.raw)):
+            raise FloatingPointError("non-finite CP factors")
+    except _NUMERIC_ERRORS as err:
+        # 0.13.2: a numerical failure fails this separation, not the fit.
+        _count_work(sep_env, counter, None)
+        _numeric_failure(sep_env, "cp_als", err)
+        result = _failed_decomposition(G, M, sep.rank)
+        sep_env.cp_cache[key] = result
+        return result
     if c.cp_refine_iterations:
         from nsr_engine.separable import cp_refine
 
-        result = cp_refine(G, M, result, iterations=c.cp_refine_iterations,
-                           scale=_grouped_scale(tensor, sep.grouping), counter=counter)
+        t0 = time.perf_counter()
+        before = result.max_error
+        try:
+            refined = cp_refine(G, M, result, iterations=c.cp_refine_iterations,
+                                scale=_grouped_scale(tensor, sep.grouping), counter=counter,
+                                **({"method": c.cp_refine_method} if c.cp_refine_method != "dense" else {}))
+            if np.isfinite(refined.offset) and all(np.isfinite(A).all() for A in refined.raw):
+                result = refined
+            else:
+                raise FloatingPointError("non-finite refined factors")
+        except _NUMERIC_ERRORS as err:
+            _numeric_failure(sep_env, "cp_refine", err)
+        total = sep_env.counter
+        total["cp_refine_calls"] = total.get("cp_refine_calls", 0) + 1
+        total["cp_refine_seconds"] = total.get("cp_refine_seconds", 0.0) + time.perf_counter() - t0
+        if np.isfinite(before) and np.isfinite(result.max_error):
+            total["cp_refine_gain"] = total.get("cp_refine_gain", 0.0) + max(0.0, before - result.max_error)
     _count_work(sep_env, counter, None)
     sep_env.cp_cache[key] = result
+    return result
+
+
+_NUMERIC_ERRORS = (np.linalg.LinAlgError, FloatingPointError, ValueError, ZeroDivisionError,
+                   OverflowError)
+
+
+def _numeric_failure(sep_env, where, err):
+    counter = sep_env.counter
+    counter["numeric_failures"] = counter.get("numeric_failures", 0) + 1
+    by = counter.setdefault("numeric_failures_by", {})
+    by[where] = by.get(where, 0) + 1
+
+
+def _failed_decomposition(G, M, rank):
+    """Neutral factors for a failed decomposition: every rank term marked failed."""
+    from nsr_engine.separable import CPResult
+
+    values = G[M] if M is not None else G.ravel()
+    offset = float(np.mean(values[np.isfinite(values)])) if np.isfinite(values).any() else 0.0
+    raw = [np.ones((n, rank)) for n in G.shape]
+    result = CPResult(factors=[np.array(A) for A in raw], weights=np.zeros(rank), offset=offset,
+                      max_error=math.inf, rms_error=math.inf, raw=raw)
+    result.normalization["failed"] = True
     return result
 
 
@@ -1463,8 +1821,13 @@ def _finish_child(sep: SepState, j: int, tree, info: SampleInfo, sep_env, env, f
                             lawson=min(c.lawson_iterations, 2), constraints=sep.constraints,
                             init=sep.raw, init_offset=sep.offset, seed=sep_env.seed, counter=counter,
                             scale=_grouped_scale(tensor, sep.grouping))
-        except (np.linalg.LinAlgError, ValueError):
+        except _NUMERIC_ERRORS as err:
             sep.constraints.pop((g, r), None)
+            _numeric_failure(sep_env, "resolve", err)
+            return
+        if not (np.isfinite(result.offset) and all(np.isfinite(A).all() for A in result.raw)):
+            sep.constraints.pop((g, r), None)
+            _numeric_failure(sep_env, "resolve", None)
             return
         _count_work(sep_env, counter, None)
         if key is not None:
@@ -1503,6 +1866,8 @@ def _finalize_separation(sep: SepState, tree, info: SampleInfo, sep_env):
             info.theta_hints[slots[1 + r]] = 0.0
     if sep.target.log and sep.slot.target_id is not None and _is_log_child(sep, tree, sep_env.log_sign):
         info.linear_slots = slots
+    if sep_env.config.vp_all:
+        info.vp_slots.append(slots)
 
 
 def _is_log_child(sep, tree, sign=1):
@@ -1552,6 +1917,10 @@ def _fallback_child(sep, r, tokens, support, info, offset, env):
     starts = safe_starts(program, support.arrays, None)
     for k, value in enumerate(starts[0]):
         info.theta_hints[offset + k] = float(value)
+
+
+def _prefix_hash(prefix, child) -> str:
+    return hashlib.sha1(("\x1f".join(prefix) + "\x1e" + "\x1f".join(child)).encode()).hexdigest()
 
 
 def _cache_key(values, group, budget) -> str:
@@ -1654,6 +2023,90 @@ def _search_fit(tokens, support, values, sep_env, env, hint_offset, hints, extra
     scale = theta2[k0 - 1]
     offset = theta2[0] if cfg.span_offset else 0.0
     return pred, inner, float(loss), _fit_detail(pred, values, scale, offset)
+
+
+def _select_child(fits, tokens, lengths, support, values, sep_env, env):
+    """0.13.2 child selection: guard, dedupe, then a lexicographic order.
+
+    Returns the fits (guarded and duplicate candidates get an infinite loss,
+    so they are neither selected nor cached) and the provenance record.
+    """
+    from nsr_engine.node_cost import exported_nodes
+
+    cfg = sep_env.config
+    counter = sep_env.counter
+    features = list(support.arrays)
+    fits = list(fits)
+    n = len(fits)
+    guarded, duplicates = [], []
+    if cfg.child_constant_guard > 0:
+        spans = [float(np.ptp(v)) for v in support.arrays.values()] or [1.0]
+        span = max(max(spans), 1e-12)
+        limit = cfg.child_constant_guard * max(span, 1.0 / span)
+        for k, (pred, theta, loss, detail) in enumerate(fits):
+            if math.isfinite(loss) and len(theta) and np.max(np.abs(theta)) > limit:
+                guarded.append(k)
+                fits[k] = (pred, theta, math.inf, detail)
+        counter["child_guard_binds"] = counter.get("child_guard_binds", 0) + len(guarded)
+    if cfg.child_dedupe:
+        kept = []
+        for k, (pred, _, loss, _) in enumerate(fits):
+            if pred is None or not math.isfinite(loss):
+                continue
+            if any(np.allclose(pred, fits[j][0], rtol=1e-9, atol=1e-12) for j in kept):
+                duplicates.append(k)
+                fits[k] = (pred, fits[k][1], math.inf, fits[k][3])
+            else:
+                kept.append(k)
+        counter["child_duplicates"] = counter.get("child_duplicates", 0) + len(duplicates)
+    loss = [f[2] if math.isfinite(f[2]) else math.inf for f in fits]
+    keys: dict = {"loss": loss}
+    if "nodes" in cfg.child_select:
+        keys["nodes"] = [(exported_nodes(t, features, env.pow_domain) or math.inf)
+                         if math.isfinite(loss[k]) else math.inf for k, t in enumerate(tokens)]
+    if "robust" in cfg.child_select:
+        keys["robust"] = [_rounded_loss(t, fits[k], support, values, env, cfg.child_round_digits)
+                          if math.isfinite(loss[k]) else math.inf for k, t in enumerate(tokens)]
+    pool = [k for k in range(n) if math.isfinite(loss[k])] or list(range(n))
+    tol = cfg.child_select_tolerance
+    for name in cfg.child_select:
+        v = keys[name]
+        best = min(v[k] for k in pool)
+        if not math.isfinite(best):
+            break
+        if name == "loss":
+            pool = [k for k in pool if v[k] <= best * (1 + tol) + 1e-300]
+        else:
+            pool = [k for k in pool if v[k] == best]
+    win = min(pool, key=lambda k: (loss[k], lengths[k], k))
+    by_loss = min(range(n), key=lambda k: (loss[k], lengths[k], k))
+    if win != by_loss:
+        counter["child_select_changed"] = counter.get("child_select_changed", 0) + 1
+    record = dict(order=list(cfg.child_select), tolerance=tol, selected=win, by_loss=by_loss,
+                  guarded=guarded, duplicates=duplicates,
+                  **{name: [float(x) for x in keys[name]] for name in keys if name != "loss"})
+    return fits, record
+
+
+def _rounded_loss(tokens, fit, support, values, env, digits):
+    """Max absolute error after rounding the child's constants (outer scale refit)."""
+    pred, theta, loss, detail = fit
+    features = list(support.arrays)
+    program = compile_prefix(tokens, features=features, pow_domain=env.pow_domain)
+    if program is None:
+        return math.inf
+    theta = np.asarray(theta, dtype=np.float64)
+    rounded = np.array([float(f"{t:.{digits}g}") for t in theta]) if len(theta) else theta
+    with np.errstate(all="ignore"):
+        f = program.evaluate(support.arrays, rounded, support.n)
+    if f is None:
+        return math.inf
+    f = np.broadcast_to(np.asarray(f, dtype=np.float64), (support.n,))
+    if not np.isfinite(f).all():
+        return math.inf
+    basis = np.column_stack((np.ones(support.n), f))
+    coef = np.linalg.lstsq(basis, values, rcond=None)[0]
+    return float(np.max(np.abs(basis @ coef - values)))
 
 
 def _fit_detail(pred, values, scale, offset):

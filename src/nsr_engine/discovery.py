@@ -79,6 +79,9 @@ def _check_separation(engine, sep):
         raise ValueError("separation requires discovery_mode='hierarchical'")
     if not sep.separate:
         return
+    if getattr(sep, "node_budget", False):
+        _check_separation_nodes(engine, sep)
+        return
     tokens = math.ceil(0.8 * engine.max_nodes)
     consts = math.floor(0.35 * engine.max_nodes)
     problems = []
@@ -91,6 +94,37 @@ def _check_separation(engine, sep):
         raise ValueError("separation with max_nodes=%d cannot reach a full separated tree: %s. "
                          "Raise max_len and the free-constant caps, or lower max_nodes."
                          % (engine.max_nodes, "; ".join(problems)))
+
+
+def _check_separation_nodes(engine, sep):
+    """Node-aware budgets (0.13.2): a full separated tree must fit ``max_nodes``.
+
+    A separation of ``max_rank`` over two groups, every child at its minimum
+    room, must fit in ``max_nodes`` exported nodes (skeleton cost measured on
+    the export), in ``max_len`` tokens and in the free-constant caps.
+    """
+    from nsr_engine._guided_policy import _layout_needs
+    from nsr_engine.node_cost import layout_node_cost
+
+    rank, groups = sep.max_rank, 2
+    n = rank * groups
+    min_tokens = max(1, math.ceil(sep.min_child_room * engine.max_len)) if sep.min_child_room else 1
+    min_nodes = max(1, math.ceil(sep.min_child_room * engine.max_nodes)) if sep.min_child_room else 1
+    fixed, consts, _, _ = _layout_needs(rank, groups)
+    need_nodes = layout_node_cost(rank, groups) + n * min_nodes
+    need_tokens = fixed + n * min_tokens
+    problems = []
+    if need_nodes > engine.max_nodes:
+        problems.append(f"max_nodes={engine.max_nodes} < {need_nodes} exported nodes")
+    if need_tokens > engine.max_len:
+        problems.append(f"max_len={engine.max_len} < {need_tokens} tokens")
+    for name in ("search_max_free_consts", "refine_max_free_consts"):
+        if getattr(engine, name) < consts:
+            problems.append(f"{name}={getattr(engine, name)} < {consts}")
+    if problems:
+        raise ValueError("separation of rank %d over two groups cannot reach a full tree within "
+                         "max_nodes=%d: %s. Lower max_rank or min_child_room, or raise the caps."
+                         % (rank, engine.max_nodes, "; ".join(problems)))
 
 
 def node_count(expr, cap):

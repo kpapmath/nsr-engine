@@ -1,5 +1,86 @@
 # Changelog
 
+## 0.13.2
+
+All new options are off by default. With them off, 0.13.1 is reproduced
+token for token (checked against a fixture made by the 0.13.1 release), and
+the 0.11/0.12/0.13.0 paths, defaults and saved configurations are unchanged.
+See [docs/separable_discovery.md](docs/separable_discovery.md#large-separations-0132).
+
+### Added
+
+- Node-aware budgets (`SeparationConfig.node_budget`): a per-grammar cost
+  model measured on the export itself (`nsr_engine.node_cost`; root and
+  per-(parent, argument) costs, separation skeletons in context, folding of
+  constant subtrees), a running projection of exported nodes with exact
+  corrections near a limit, node masks on tokens, LOG/SEPARATE, the rank,
+  grouping and budget heads, `min_child_room` and child-search clones, node
+  rooms per child, and a config check in nodes. Projected against exported
+  nodes is reported in `discovery_stats_["nodes"]`.
+- Delayed credit (`delayed_credit_weight`, `delayed_credit_decay`,
+  `ProgressiveConfig.train_promote_every`): stage-2 promotions during
+  training whose reward gains are credited to the sampling trace (exact
+  replay, batch-age weighting) and offered to the replay buffer.
+- `ProgressiveConfig.screen_per_constant`: screen iterations and the
+  least-squares proposal grow with the number of free constants.
+- `vp_all`: a minimax LP start for the outer offset and scales of every
+  separation (log root against `ln |y|`, otherwise `y` with the objective's
+  denominators; affinity checked numerically).
+- `rank_baseline`: REINFORCE baselines per (LOG, rank, groups) for tokens
+  and per LOG choice for the separation heads.
+- Collapse guard options: `collapse_cooldown`, `collapse_per_head` (restart
+  only heads below the entropy floor), `collapse_give_up`; restart events
+  with cause and effect in `discovery_stats_["head_restart_events"]`.
+- Cache options: `child_cache_offer_prob`, `child_cache_no_repeat` (a cached
+  child is never forced where it would rebuild a selected structure);
+  offers, wins and withheld duplicates reported.
+- `log_evidence`: the LOG logit sees the best Stage-1 errors in `ln y` and in
+  `y` (learned, zero-initialized); `Analysis.y_table` computes the y-space
+  table lazily.
+- Child quality: `child_select` (loss, then exported nodes and/or a
+  rounding-robust loss, with `child_select_tolerance`), `child_constant_guard`,
+  `child_dedupe`; the selection is recorded in provenance.
+- `cp_refine_method="structured"`: Levenberg-Marquardt on the CP normal
+  equations without a dense Jacobian (about 15x faster on 19 x 24 x 23
+  grids).
+- Benchmark files: `examples/separable_fix2_*.py` (suite h: planted
+  rank-3 log-separable targets that fit a 60- or 100-node cap),
+  `examples/separable_node_budget.py`, and the pre-registration
+  `docs/separable_fix2_preregistration.md` with hashes.
+
+### Fixed
+
+- A numerical failure (`LinAlgError` and similar, or non-finite factors)
+  in Stage 1, CP-ALS, `cp_refine` or a re-solve now fails that table cell or
+  separation instead of the fit. Counted in
+  `discovery_stats_["separation_counters"]["numeric_failures"]`.
+- Infinite Stage-1 table cells are ignored by the rank and grouping head
+  features.
+
+### Results
+
+The pre-registered benchmark (78 data sets, seven arms, compute-matched;
+`docs/separable_fix2_preregistration.md`) is **not a success**:
+
+- `full` (Stages 1-5) against the 0.13.1 child-search arm ties at both node
+  caps: median paired difference -2.3 pp at cap 60 and +0.5 pp at cap 100
+  (p = 0.73 and 0.76, 62 pairs). No arm recovered any of the 8 noise-free
+  planted suite-h targets (E <= 1e-4), the oracle arm included.
+- Node budgets worked as intended: no separated structure was rejected at
+  the node cap (node-cap rejections of all structures 35% -> 11%; valid
+  fraction on planted suites 0.47 -> 0.65), but the selected models were not
+  more accurate.
+- The trained policy still ties the untrained one (-0.3 pp, p = 0.33 and
+  0.36). Under compute matching the arms ran a median of 3-5 batches.
+- `cp_refine` time per fit fell from 32 s to 2.4 s; batches are still
+  slower than 0.13.1 (24.6 s against 21.4 s), mostly SymPy node corrections
+  and larger screens. In the wall-matched secondary (6 data sets) `full` and
+  `child131` tie 3-3; `child131` overran its wall budget on two large grids.
+
+- The planted-recovery test (19 x 24 x 23 grids, oracle rank and grouping,
+  `max_nodes=100`) recovered 0 of 5 seeds (best E 0.054-0.21); it is marked
+  as an expected failure with the measured rate.
+
 ## 0.13.1
 
 All new options are off by default. With them off, 0.13.0 is reproduced

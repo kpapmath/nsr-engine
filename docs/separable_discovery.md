@@ -1,4 +1,4 @@
-# Learned separable decomposition (0.13.0, 0.13.1)
+# Learned separable decomposition (0.13.0, 0.13.1, 0.13.2)
 
 This opt-in `separation` section of `NeuralDiscoveryConfig` lets the
 hierarchical controller decide to model `ln y` and to split a slot into a
@@ -780,3 +780,344 @@ child search was better on all four (0.48 vs 0.044, 0.34 vs 0.077, 1.00 vs
 * **Worst cases.** At cap 60 the pooled worst case of `child` (1.41) is worse
   than that of `sep013` (0.78), and suite-e extrapolation is worse at the
   median.
+
+## Large separations (0.13.2)
+
+0.13.1 child search made separated models more accurate but recovered no
+planted target. Diagnostics of that release showed why large separations
+lost: they were rejected at the node cap after the policy had spent its token
+budget (a token budget says little about exported size), their score was
+judged after a short screen while many constants were still unfitted, their
+later improvements in promotion and polish never reached the policy, and a
+few numerical failures (an SVD that did not converge) could end a fit.
+0.13.2 adds options for each of these, all off by default. With them off,
+0.13.1 is reproduced token for token (checked against a fixture made by the
+0.13.1 release, `tests/data/separation_0131_golden.json`), as are the
+0.11/0.12/0.13.0 paths and saved models.
+
+The policy is still the only source of structure: every new option either
+masks choices that cannot fit the caller's `max_nodes`, changes how
+constants are fitted, or changes the training signal. No template, prior,
+formula family or threshold other than the caller's `max_nodes` is added.
+
+### Stage 1: node-aware budgets (`node_budget`)
+
+* **Cost model, measured, not hand-written** (`nsr_engine.node_cost`). For
+  each grammar the cost of every token is measured once on the export
+  itself (`to_sympy`, then `sympify`, then the preorder node count used by
+  `node_cap`), both at the root and in every (parent, argument) context,
+  because SymPy rewrites depend on context: `a - b` exports as
+  `Add(a, Mul(-1, b))` (3 nodes for `-`), `log` as `log(Abs(a) + 1e-10)` (4),
+  a constant under `-` folds into one number. The cost of a separation
+  skeleton (`C0 + sum_r C_r prod_g child`) is measured the same way, in its
+  parent's context. Subtrees without a variable count as one node, as export
+  folds them.
+* **Running projection and exact corrections.** The sampler keeps a running
+  projection of exported nodes per row. Near a limit (when the room left is
+  within a quarter of `max_nodes`) it replaces the projection by the exact
+  count of the partial tree, exported with placeholder symbols for the open
+  slots, at each child's end and every `max_nodes // 8` projected nodes.
+* **Masks.** Tokens, the LOG and SEPARATE actions, the rank, grouping and
+  budget heads, `min_child_room` and child-search clones all respect the
+  node room as well as the token room. Every open slot reserves the
+  cheapest leaf in its own context. Each child gets a node room and a token
+  room (equal split, or the learned split of the budget head).
+* **Config check in nodes.** With `node_budget`, a separation of `max_rank`
+  over two groups with every child at its minimum room must fit
+  `max_nodes` (in nodes) and `max_len` (in tokens), or the fit is refused
+  with a `ValueError`.
+* **Reports.** `discovery_stats_["nodes"]`: structures, projected against
+  exported (equal, over, under, a histogram of differences), separated
+  structures and how many of them hit `node_cap`. Per batch,
+  `metrics["node_budget"]`: decisions, binds, masked steps, corrections and
+  overruns.
+
+The projection is not exact. On random policy samples (caps 40 and 60)
+projected equals exported for about 60-90% of samples, depending on how
+often exact corrections run, and about 4% of separated samples still exceed
+the cap by 1-5 nodes. SymPy can make a partial tree's exact count grow
+after its tokens are committed (flattened sums, combined like terms). Those
+samples are still rejected at export, as before.
+
+### Stage 2: credit for large structures
+
+* **Delayed credit** (`delayed_credit_weight`, `delayed_credit_decay`, with
+  `ProgressiveConfig.train_promote_every`). Every `train_promote_every`
+  batches, a stage-2 promotion runs during training, on the same selection
+  rule as the final polish. When a structure's training reward improves,
+  the gain (capped at 5) is credited once to the trace that sampled it,
+  with weight `decay ** age` (age in batches), through an exact replay of
+  that trace. The improved reward also goes to the replay buffer. Reported
+  in `discovery_stats_["delayed_credit"]` and per batch: promotions,
+  structures promoted, improved, credited, total and largest gain.
+* **Screen effort per constant** (`ProgressiveConfig.screen_per_constant`).
+  The screen gets `screen_iterations + ceil(k * m)` iterations for `m` free
+  constants, and the least-squares proposal grows in proportion. The extra
+  work is charged as solver work.
+* **Variable projection for every separation** (`vp_all`). For each
+  separation the outer offset and scales get one minimax LP start: under a
+  log root against `ln |y|`, otherwise against `y` with the objective's
+  denominators. Affinity is checked numerically on the LP rows, so nested
+  separations are projected where the composition is affine and skipped
+  elsewhere. The start family is `separation_vp_all`.
+* **Rank-aware baseline** (`rank_baseline`, `rank_baseline_decay`). The
+  dense REINFORCE term compares a sample's tokens with the running mean of
+  samples of the same (LOG, rank, groups) kind, and its rank, grouping and
+  budget decisions with samples of the same LOG choice. A large separation
+  is no longer penalized for being compared with small unseparated models.
+
+### Stage 3: search health
+
+* **Collapse guard** (`collapse_cooldown`, `collapse_per_head`,
+  `collapse_give_up`). A restart is suppressed within `collapse_cooldown`
+  batches of the last one. In per-head mode only the heads whose entropy is
+  below `head_entropy_floor` are re-initialized (`rank`, `grouping`,
+  `budget`, `log`, `separate`). After `collapse_give_up` restarts in a row
+  that did not raise the new-structure rate, the guard stops. Every restart
+  is reported with its cause, the heads, and the rate before and after
+  (`discovery_stats_["head_restart_events"]`).
+* **Cache offers** (`child_cache_offer_prob`, `child_cache_no_repeat`).
+  Cached children are offered at a rate (drawn from a separate generator, so
+  the policy's sampling stream is unchanged). A cached child is never forced
+  where that prefix with that child was already selected, so the cache
+  cannot rebuild an evaluated structure. Offers, wins and withheld
+  duplicates are reported (`discovery_stats_["child_cache"]`).
+* **LOG evidence** (`log_evidence`). The LOG logit gets a learned linear
+  term, zero at initialization, of the best Stage-1 error in `ln y` and of
+  the error in `y` at the same (grouping, rank). When a separation of the
+  root `y` is chosen on sign-definite data, the y-space table is computed
+  then, once per fit, and charged as separation work.
+* **Domain feedback** into decoder masks was not added. The existing
+  generation masks already run inside separation children (every emitted
+  token goes through the abstract builder). A feedback loop from
+  `domain_invalid` rejections would be a learned or hand-written rule on top
+  of them; it is left out. `domain_invalid` counts are reported per arm in
+  the benchmark.
+
+### Stage 4: child quality
+
+* **Selection** (`child_select`, `child_select_tolerance`,
+  `child_round_digits`). Among the K candidates of a child search, the
+  order is loss first, then optionally exported nodes and a rounding-robust
+  loss (constants rounded to `child_round_digits` significant digits, outer
+  scale refitted). Losses within the relative tolerance tie. The order, the
+  keys and the winner are recorded in `provenance["sampled"]`.
+* **Constant guard** (`child_constant_guard`): a candidate whose fitted
+  constants exceed this multiple of the input range (or of its inverse) is
+  not selected; binds are counted.
+* **Deduplication** (`child_dedupe`): candidates that compute the same
+  function on the support are counted once; the duplicates are neither
+  selected nor cached. They are not resampled, as that would need another
+  fork of the clone rows; the number of duplicates is reported.
+
+### Stage 5: robustness and cost
+
+* **Numerical failures** (always on; no effect when nothing fails). A
+  `LinAlgError`, `FloatingPointError`, `ValueError`, overflow or non-finite
+  result in Stage 1, CP-ALS, `cp_refine` or a re-solve fails that table cell
+  or that separation (every rank term is marked failed and starts switched
+  off), not the fit. Counted in `separation_counters["numeric_failures"]`
+  by place.
+* **Structured `cp_refine`** (`cp_refine_method="structured"`). A
+  Levenberg-Marquardt step on the normal equations, with `J^T J` assembled
+  block by block from per-cell products of the other modes (bincount),
+  without a dense cells-by-parameters Jacobian. On a 19 x 24 x 23 grid it
+  took 1.3-1.4 s against 22-24 s for the dense solver (100 evaluations).
+  The error was the same at rank 3; at rank 4 it was worse in one test
+  (0.10 against 0.047). Seconds and error reduction are reported
+  (`cp_refine_seconds`, `cp_refine_gain`).
+
+**Profile of one separated batch** (`examples/separable_fix2_profile.py`,
+suite-h seed 1101, full 19 x 24 x 23 grid, `max_len=80`, `max_nodes=100`,
+32 samples with the oracle rank and grouping; raw output in
+`docs/separable_fix2_runs/profile.txt`):
+
+| | 0.13.1 (`child131`) | 0.13.2 (`full`) |
+| --- | --- | --- |
+| batch seconds | 62 | 73 |
+| `cp_refine` seconds | 19.4 | 2.2 |
+| exact node corrections (SymPy) | none | 15 |
+| screen (more iterations per constant) | 11 | 19 |
+| separated rejected at the node cap | not measured | 0 of 3 |
+
+`cp_refine` is no longer a cost. The batch is still slower because of the
+exact node corrections and the larger screens.
+
+### Configuration (0.13.2 fields, all off by default)
+
+| Field | Default | Benchmark `full` | Meaning |
+| --- | --- | --- | --- |
+| `SeparationConfig.node_budget` | False | True | node-aware masks and rooms |
+| `delayed_credit_weight` / `delayed_credit_decay` | 0.0 / 0.9 | 0.5 / 0.9 | delayed credit |
+| `ProgressiveConfig.train_promote_every` | 0 | 4 | stage-2 promotion during training (batches) |
+| `ProgressiveConfig.screen_per_constant` | 0.0 | 0.25 | extra screen iterations per constant |
+| `vp_all` | False | True | minimax LP start for every separation |
+| `rank_baseline` / `rank_baseline_decay` | False / 0.9 | True / 0.9 | baselines per (LOG, rank, groups) |
+| `collapse_cooldown` | 0 | 10 | batches between restarts |
+| `collapse_per_head` | False | True | restart only heads below the floor |
+| `collapse_give_up` | 0 | 3 | stop after this many restarts without effect |
+| `child_cache_offer_prob` | 1.0 | 0.5 | rate of cache offers |
+| `child_cache_no_repeat` | False | True | never rebuild a selected prefix + child |
+| `log_evidence` | False | True | Stage-1 ln y and y errors into the LOG logit |
+| `child_select` / `child_select_tolerance` | ("loss",) / 0.0 | ("loss", "nodes") / 0.05 | child selection order |
+| `child_round_digits` | 3 | 3 | digits for the "robust" key |
+| `child_constant_guard` | 0.0 | 1000 | constant guard (multiple of input range) |
+| `child_dedupe` | False | True | drop duplicate candidates |
+| `cp_refine_method` | "dense" | "structured" | CP refinement solver |
+
+Benchmark values were fixed before the registered run, not tuned against
+it.
+
+### Cost model (0.13.2)
+
+All new work is charged in the same units as before and enters
+`solver_work` and compute matching: in-training promotions (their fit
+evaluations), the larger screens and least-squares proposals, the LP starts
+of `vp_all` (residual evaluations on at most 1,500 rows), the y-space table
+of `log_evidence` (ALS cells), and `cp_refine` (cells per residual,
+cells times rank squared per normal-equation assembly). Exact node
+corrections and the node cost tables are SymPy time, not solver work. They
+show up in wall time only, which the wall-matched secondary run measures.
+
+### Measured results (0.13.2)
+
+The design is pre-registered in
+[separable_fix2_preregistration.md](separable_fix2_preregistration.md), with
+hashes in `separable_fix2_preregistration.sha256`; all 37 hashed files still
+matched after the compute-matched, wall-matched and planted-recovery runs.
+Only afterwards did `src/nsr_engine/__init__.py` change (the version string). Seeds 1201-1208 on suites a-e (48 data
+sets), 1301-1306 on suite g (6) and 1401-1424 on suite h (24), seven arms,
+compute-matched to `base`; four workers took 13.1 hours (12:27-01:35).
+Raw output is in `docs/separable_fix2_runs/compute/`, the analysis in
+`docs/separable_fix2_runs/summary_compute.json`. No run crashed; every arm
+has a finite cap-100 error on every data set.
+
+**Registered outcome: not a success.** Neither primary endpoint holds.
+
+| Primary 1: `full` - `child131`, suites a, b, c1, c2, g, h (62 pairs) | cap 60 | cap 100 |
+| --- | --- | --- |
+| median E, `full` / `child131` | 0.318 / 0.333 | 0.262 / 0.229 |
+| median paired d | -2.3 pp | +0.5 pp |
+| wins / losses | 35 / 27 | 30 / 32 |
+| Wilcoxon p (Holm) | 0.73 (1.0) | 0.76 (1.0) |
+| suite d, `full` - `base` | -17.6 pp, p = 0.039 (no loss) | -17.6 pp, p = 0.008 (no loss) |
+
+Primary 2: on the 8 noise-free suite-h data sets no arm recovered the target
+(E <= 1e-4): 0/8 for `full`, `child131` and every other arm, `full_oracle`
+included.
+
+**Secondary results** (no claims; medians over data sets):
+
+* **Learning.** `full` - `full_frozen`: -0.3 pp at both caps (31/26 and
+  32/26, p = 0.33 and 0.36). The trained policy still ties the untrained
+  one.
+* **The ladder.** `nodes` - `child131` -0.6 / -0.4 pp (p = 0.42 / 0.39),
+  `credit` - `nodes` +0.1 / +0.3 pp (p = 0.99 / 0.42), `full` - `credit`
+  +0.8 / +1.2 pp (p = 0.34 / 0.43). No step is distinguishable from zero.
+* **Reference.** `full_oracle` - `full`: -6.4 pp at both caps (p = 0.002 and
+  2e-5): knowing the rank and grouping still helps; the heads do not find
+  them.
+* **Against `base`.** `full` - `base`: -35 pp at both caps (56/5 and 60/2),
+  the same as `child131` - `base`.
+* **Per suite** (cap 100, `full` - `child131`): a +2.0, b -6.9, c1 -0.3, c2
+  -5.6, d +1.9, e +3.1, g +0.5, h +2.4 pp; none with p < 0.15.
+* **Node cap.** Rejections at the node cap fell from 34.7% of unique
+  structures (`child131`) to 10.9-11.6% with node budgets; separated
+  structures rejected at the node cap: 0 in every node-budget arm. The valid
+  fraction on planted suites rose from 0.47 to 0.64-0.66 (`base` 0.40).
+* **Projection.** Projected equalled exported for only about 31% of
+  structures (median per run), with a mean absolute difference of 6.3-9.2
+  nodes: far from the limit the projection is not corrected and SymPy's
+  rewrites make the export smaller than projected. The projection is
+  conservative where it matters (no separated node-cap rejections).
+* **Few batches.** Under compute matching the separation arms ran a median
+  of 3-5 batches of 32 (`base` set the work: about 18,000 evaluations);
+  `full` ran the fewest (median 3) because of the larger screens. Delayed
+  credit's in-training promotion (every 4 batches) ran on 26 data sets for
+  `credit` and 17 for `full`, improving 169 and 110 structures in total.
+  No collapse-guard restart was triggered in any arm.
+* **LOG and rank on suite h.** Every suite-h target is log-separable, yet
+  LOG was chosen for about 5% of separations (`full`); rank 3 was sampled
+  for 23% (`full_oracle`: 100%). Stage 1's best cell in the table was the
+  planted (rank 3, three groups) on 1 of the 24 suite-h data sets (mostly
+  rank 4 over two groups, 14 of 24).
+* **Child quality.** In `full` the constant guard bound 630 candidates,
+  selection by nodes changed the winner 400 times, 43 duplicates were
+  dropped, and 52 cache offers were withheld as repeats (7 made).
+* **Numerical failures** caught: 1 (`child131`) and 2 (`nodes`) in 78 data
+  sets; 0 in the other arms. Before 0.13.2 each would have ended the fit.
+* **Cost.** Seconds per batch: `base` 6.8, `child131` 21.4, `nodes` 28.6,
+  `credit` 30.4, `full` 24.6. `cp_refine` time per fit: 32 s (`child131`)
+  against 2.4 s (`full`).
+* **Extrapolation** (cap 100, `full` - `child131`, median per suite): a -52,
+  b -33, e -42, c1 +4, c2 +43, d +3, g +5, h +14 pp; mixed.
+
+**Wall-matched secondary** (suite h seeds 1401, 1402, 1404, 1405 and suite
+g seeds 1301, 1302; `child131` and `full` get `base`'s fit time; 3 workers,
+29 minutes; `docs/separable_fix2_runs/wall/`, `summary_wall.json`):
+
+| data set | `base` E (cap 100) | `child131` E | `full` E | batches `base` / `child131` / `full` |
+| --- | --- | --- | --- | --- |
+| g 1301 | 0.640 | 0.714 | 0.405 | 13 / 1 / 5 |
+| g 1302 | 0.594 | 0.264 | 0.279 | 14 / 9 / 6 |
+| h 1401 | 0.485 | 0.528 | 0.190 | 13 / 1 / 4 |
+| h 1402 | 0.712 | 0.445 | 0.350 | 14 / 9 / 5 |
+| h 1404 | 0.433 | 0.126 | 0.236 | 13 / 8 / 4 |
+| h 1405 | 0.752 | 0.622 | 0.730 | 14 / 1 / 3 |
+
+`full` - `child131`: 3 wins and 3 losses at both caps (median -0.3 pp at
+cap 60, -4.0 pp at cap 100; p = 1.0 and 0.69): a tie on six data sets, no
+recovery (0/2 noise-free). On two data sets `child131` overran its wall
+budget badly (505 s and 844 s against 166 s and 205 s): its first batch,
+with the dense `cp_refine` on a large grid, cannot be interrupted, and it
+finished a single batch. `full` stayed within 0-25% of the budget.
+
+**Example** (`examples/separable_node_budget.py 1 40`, suite-h seed 1, full
+19 x 24 x 23 grid, no noise, planted 61 exported nodes, oracle rank and
+grouping, 40 batches of 16, `max_nodes=100`; output in
+`docs/separable_fix2_runs/example_node_budget.txt`):
+
+| | 0.13.1 | 0.13.2 |
+| --- | --- | --- |
+| separated structures (unique) | 44 | 53 |
+| valid | 7 | 37 |
+| rejected at the node cap | 34 | 0 |
+| best separated E (nodes) | 0.071 (100) | 0.088 (76) |
+| seconds | 1,134 | 2,206 |
+
+Node-aware budgets do what the prompt asked for here: 0.13.1 lost 34 of 44
+separated structures to the node cap, 0.13.2 none. Neither run recovered
+the target, and the best separated model of 0.13.2 is not more accurate. The
+example does not show a recovery.
+
+**Planted recovery test** (`tests/test_node_budget.py`, slow; settings
+fixed before the run): suite-h targets on full 19 x 24 x 23 grids, no noise,
+oracle rank and grouping, all 0.13.2 options of `full`, `max_nodes=100`, 60
+batches of 16, seeds 1-5. Measured on 2026-12-22: **0/5 recovered** (E <=
+1e-4); best E 0.088, 0.090, 0.069, 0.054 and 0.205, with 76, 76, 86, 64 and
+79 nodes (`docs/separable_fix2_runs/planted_recovery.txt`, 99 minutes on 4
+cores). The 0.13.1 test (12^3 grids, 120 nodes) measured 0/5 with best E
+0.043-0.17. The test is marked as an expected failure with this rate; the
+settings were not changed to make it pass.
+
+### Limitations (0.13.2)
+
+* **No recovery, and no gain over 0.13.1.** The registered comparison is a
+  tie at both caps. Node budgets did what they were built for (no separated
+  structure lost to the node cap; a third of all structures saved from it),
+  but that did not lower the selected model's error.
+* **The policy still does not learn.** The trained `full` ties
+  `full_frozen`. Under compute matching the arms get only a few batches;
+  whether the delayed-credit and baseline changes would matter with a
+  longer search is not measured here.
+* **The heads miss the structure.** The oracle helps by 6 pp; LOG is rarely
+  chosen on log-separable data, and the Stage-1 table's best cell is rarely
+  the planted one with the screening settings used.
+* **The node projection is approximate** (about 4% of separated samples on
+  the test fixture still exceed the cap by a few nodes; far from the cap the
+  projection over-counts).
+* **Cost.** The node-aware arms are slower per batch than `child131` (exact
+  corrections in SymPy, larger screens).
+* **Domain feedback** into the decoder masks was not implemented; duplicate
+  child candidates are dropped, not resampled.
+

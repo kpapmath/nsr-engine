@@ -61,6 +61,11 @@ class ProgressiveConfig:
     max_wall_seconds: float | None = None
     # 0.13.1: share of the wall and work limits kept for the final promotions.
     polish_reserve: float = 0.0
+    # 0.13.2: extra screen iterations per free constant (the least-squares
+    # proposal grows in proportion), and a stage-2 promotion every this many
+    # batches during training (0: none), whose gains feed delayed credit.
+    screen_per_constant: float = 0.0
+    train_promote_every: int = 0
 
 
 @dataclass(frozen=True)
@@ -231,12 +236,45 @@ class SeparationConfig:
     failed_child_fallback: bool = False
     resolve_cache: bool = False
     cp_refine_iterations: int = 0
+    # 0.13.2 (all off by default)
+    node_budget: bool = False
+    delayed_credit_weight: float = 0.0
+    delayed_credit_decay: float = 0.9
+    vp_all: bool = False
+    rank_baseline: bool = False
+    rank_baseline_decay: float = 0.9
+    collapse_cooldown: int = 0
+    collapse_per_head: bool = False
+    collapse_give_up: int = 0
+    child_cache_offer_prob: float = 1.0
+    child_cache_no_repeat: bool = False
+    log_evidence: bool = False
+    # Child quality (0.13.2): selection order among loss / nodes / robust,
+    # a relative loss tolerance for ties, rounding digits of "robust", a
+    # constant guard (multiple of the input range; 0 = off) and deduplication.
+    child_select: tuple = ("loss",)
+    child_select_tolerance: float = 0.0
+    child_round_digits: int = 3
+    child_constant_guard: float = 0.0
+    child_dedupe: bool = False
+    # cp_refine solver (0.13.2): "dense" (0.13.1, dense Jacobian) or
+    # "structured" (Gauss-Newton on the normal equations, no dense Jacobian).
+    cp_refine_method: str = "dense"
     head_entropy_floor: float = 0.0
     head_entropy_weight: float = 0.05
     collapse_new_rate: float = 0.0
     collapse_batches: int = 5
     training_reward: str = "objective"
 
+
+_ADDED_0132 = {
+    "progressive": ("screen_per_constant", "train_promote_every"),
+    "separation": ("node_budget", "delayed_credit_weight", "delayed_credit_decay", "vp_all",
+                   "rank_baseline", "rank_baseline_decay", "collapse_cooldown", "collapse_per_head",
+                   "collapse_give_up", "child_cache_offer_prob", "child_cache_no_repeat",
+                   "log_evidence", "child_select", "child_select_tolerance", "child_round_digits",
+                   "child_constant_guard", "child_dedupe", "cp_refine_method"),
+}
 
 _ADDED_0131 = {
     "progressive": ("polish_reserve",),
@@ -317,8 +355,18 @@ class NeuralDiscoveryConfig:
                 or sep.child_credit_weight < 0 or not 0 <= sep.child_credit_decay < 1
                 or sep.head_entropy_floor < 0 or sep.head_entropy_weight < 0
                 or not 0 <= sep.collapse_new_rate < 1 or sep.collapse_batches < 1
-                or sep.training_reward not in ("objective", "log_ratio", "smooth")):
+                or sep.training_reward not in ("objective", "log_ratio", "smooth")
+                or sep.delayed_credit_weight < 0 or not 0 <= sep.delayed_credit_decay < 1
+                or not 0 <= sep.rank_baseline_decay < 1 or sep.collapse_cooldown < 0
+                or sep.collapse_give_up < 0 or not 0 <= sep.child_cache_offer_prob <= 1
+                or not sep.child_select or sep.child_select[0] != "loss"
+                or any(c not in ("loss", "nodes", "robust") for c in sep.child_select)
+                or sep.child_select_tolerance < 0 or sep.child_round_digits < 1
+                or sep.child_constant_guard < 0
+                or sep.cp_refine_method not in ("dense", "structured")):
             raise ValueError("invalid separation settings")
+        if p.screen_per_constant < 0 or p.train_promote_every < 0:
+            raise ValueError("screen_per_constant and train_promote_every must be nonnegative")
         if not 0 <= p.polish_reserve < 1:
             raise ValueError("progressive.polish_reserve must be in [0, 1)")
         if sep.oracle is not None:
@@ -340,7 +388,7 @@ class NeuralDiscoveryConfig:
             del data["separation"]
         # Fields added in 0.13.1 are omitted at their defaults, so earlier
         # configs keep their dict form and fingerprint.
-        for section, names in _ADDED_0131.items():
+        for section, names in list(_ADDED_0131.items()) + list(_ADDED_0132.items()):
             if section not in data:
                 continue
             for name in names:

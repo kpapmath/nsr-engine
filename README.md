@@ -330,6 +330,12 @@ child targets from a training-only CP decomposition. See
 for candidates that failed before fitting or at export
 ([child search](docs/separable_discovery.md#child-search-and-fixes-0131),
 [example](examples/separable_child_search.py)).
+0.13.2 adds opt-in node-aware budgets (masks and rooms in exported nodes),
+delayed credit, search-health and child-quality options, a faster
+structured `cp_refine` and catching of numerical failures
+([large separations](docs/separable_discovery.md#large-separations-0132),
+[example](examples/separable_node_budget.py)); its pre-registered benchmark
+ties 0.13.1.
 
 `max_abs_relative` accepts nonzero targets of either sign. For targets with
 zeros, pass `error_mode="stabilized"` with an `error_floor`, or
