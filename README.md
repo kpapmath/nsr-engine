@@ -209,7 +209,7 @@ The defaults are small CPU-sized smoke examples; increase `--iters`,
 
 | Type       | Tokens                     |
 |------------|----------------------------|
-| Binary ops | `+ - * /`                  |
+| Binary ops | `+ - * /` (default), `pow` (opt-in) |
 | Unary ops  | `square abs log` (default) |
 | Constants  | `-1.0 -0.5 0.5 1.0 2.0`   |
 | Variables  | column names of input `X`  |
@@ -346,7 +346,7 @@ zeros, pass `error_mode="stabilized"` with an `error_floor`, or
 
 `score_metric` also accepts `"minimax"` (max |residual|), `"lp"` (the
 `metric_q`-norm, a smooth stand-in for the max, default q = 8) and
-`"max_rel"` (relative error for log targets). For raw positive targets use
+`"max_rel"` (relative error for log targets). For raw non-zero targets use
 `"max_abs_relative"` with the neural discovery settings above. Register your own with
 `nsr_engine.register_metric(name, fn, scale_fn)`: `fn(resid, y) -> float` is a
 loss (lower is better), and `scale_fn(y) -> float` is the loss of the best
@@ -475,10 +475,10 @@ fit `b0 + b1 * expression`.
 | `"mbd"` | Absolute mean bias deviation | Lower is better |
 | `"r2"` | Coefficient of determination | Higher is better |
 | `"adjusted_r2"` | Adjusted R squared using one effective predictor | Higher is better |
-| `"minimax"` | Max absolute residual | Lower is better |
+| `"minimax"` | Max absolute residual (intercept at the residuals' mid-range) | Lower is better |
 | `"lp"` | `(mean |r|^q)^(1/q)` with `q = metric_q` (8): a smooth max | Lower is better |
 | `"max_rel"` | Max relative error on exponentiated log targets | Lower is better |
-| `"max_abs_relative"` | Max absolute relative error on positive raw targets, as a fraction | Lower is better |
+| `"max_abs_relative"` | Max absolute relative error on non-zero raw targets (either sign), as a fraction | Lower is better |
 
 For `r2` and `adjusted_r2`, `front.to_frame()` reports the actual R squared
 value while Pareto dominance maximizes it internally.
