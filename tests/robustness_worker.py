@@ -7,7 +7,8 @@ For each case it runs the three exports of the search loop and prints one JSON
 line per call: ``node_cost.exported_nodes`` (generic constants),
 ``discovery._export`` and the guided (stable) export, both exact with the
 case's constants. The last line is this process's own peak resident memory
-(``{"peak_mb": ...}``). On Linux that is ``VmHWM``: the ``ru_maxrss`` a parent
+and its resident memory after imports and setup, before the first export
+(``{"peak_mb": ..., "baseline_mb": ...}``). On Linux that is ``VmHWM``: the ``ru_maxrss`` a parent
 reads after ``wait4`` includes the forking parent's high-water mark from before
 ``exec``, so it measures the test runner, not the worker.
 """
@@ -49,6 +50,7 @@ def main(path):
     X_, matrix, y_, features = prepare(engine, X, y)
     ctx = Context(engine, config, X_, matrix, y_, features)
     arrays = dict(zip(features, matrix.T))
+    baseline = resident_mb()
     for case in cases:
         tokens = tuple(case["tokens"])
         program = compile_prefix(tokens, features=features, pow_domain="abs")
@@ -68,17 +70,31 @@ def main(path):
                 outcome = f"{type(exc).__name__}: {str(exc)[:60]}"
             print(json.dumps(dict(tokens=" ".join(tokens), theta=case["theta"], call=name,
                                   seconds=time.perf_counter() - started, outcome=outcome)), flush=True)
+    return baseline
 
 
 
-def peak_mb():
+def _status_mb(field):
     try:
         with open("/proc/self/status") as status:
             for line in status:
-                if line.startswith("VmHWM:"):
+                if line.startswith(field + ":"):
                     return int(line.split()[1]) / 2 ** 10
     except OSError:
         pass
+    return None
+
+
+def resident_mb():
+    """Current resident memory (Linux); elsewhere the peak so far, which is larger."""
+    current = _status_mb("VmRSS")
+    return current if current is not None else peak_mb()
+
+
+def peak_mb():
+    peak = _status_mb("VmHWM")
+    if peak is not None:
+        return peak
     import resource
 
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -86,5 +102,5 @@ def peak_mb():
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
-    print(json.dumps(dict(peak_mb=peak_mb())), flush=True)
+    baseline_mb = main(sys.argv[1])
+    print(json.dumps(dict(peak_mb=peak_mb(), baseline_mb=baseline_mb)), flush=True)

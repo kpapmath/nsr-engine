@@ -1,8 +1,9 @@
 """0.13.3: bounded export, fast node counts, checkpoints, resume and the memory stop.
 
 * Export of constant chains (``exp``, ``expC``, ``powC``, ``*``, depth <= 8,
-  generic constants and +-10) and of mixed trees returns within 2 s with a
-  peak RSS under 500 MB, measured from the parent (``RLIMIT_AS`` set on Linux).
+  generic constants and +-10) and of mixed trees returns within 2 s and
+  allocates under 500 MB above the worker's resident memory after setup
+  (reported by the worker itself; ``RLIMIT_AS`` set on Linux).
   In 0.13.2 ``exp(exp(exp(C)))`` with ``C = 20`` ran out of memory in mpmath.
 * The fast node count agrees with SymPy on >= 10,000 policy-sampled trees and
   on the child-search samples of the node-budget tests.
@@ -103,23 +104,26 @@ def _run_child(cases, tmp_path, limit_seconds=600):
     rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
     # The worker reports its own peak: on Linux the parent's ru_maxrss for a forked
     # child includes this (pytest) process's resident set from before exec.
-    own = [r["peak_mb"] for r in rows if "peak_mb" in r]
+    own = [r for r in rows if "peak_mb" in r]
     if own:
-        peak = own[-1]
-    else:
+        peak, baseline = own[-1]["peak_mb"], own[-1]["baseline_mb"]
+    else:  # the worker died before reporting
         peak = usage.ru_maxrss / 2 ** 20 if sys.platform == "darwin" else usage.ru_maxrss / 2 ** 10
-    return [r for r in rows if "peak_mb" not in r], status, peak
+        baseline = 0.0
+    return [r for r in rows if "peak_mb" not in r], status, peak, baseline
 
 
 @pytest.mark.parametrize("op", CHAIN_OPS)
 def test_constant_chain_exports_are_bounded_in_time_and_memory(op, tmp_path):
     cases = _cases(op)
-    rows, status, peak = _run_child(cases, tmp_path)
+    rows, status, peak, baseline = _run_child(cases, tmp_path)
     assert status == 0, f"worker exited with status {status} (peak {peak:.0f} MB)"
     assert len(rows) == 3 * len(cases)
     slow = [r for r in rows if r["seconds"] > 2.0]
     assert not slow, slow[:5]
-    assert peak < 500, f"peak RSS {peak:.0f} MB"
+    # Bounded export allocation: the peak above the worker's footprint after its
+    # imports and setup (torch alone is ~900 MB resident with the default Linux wheel).
+    assert peak - baseline < 500, f"peak RSS {peak:.0f} MB, {baseline:.0f} MB before the first export"
 
 
 def test_the_0132_blowup_is_refused_before_sympy_builds_it():
