@@ -6,7 +6,10 @@
 For each case it runs the three exports of the search loop and prints one JSON
 line per call: ``node_cost.exported_nodes`` (generic constants),
 ``discovery._export`` and the guided (stable) export, both exact with the
-case's constants. The parent measures this process's peak resident memory.
+case's constants. The last line is this process's own peak resident memory
+(``{"peak_mb": ...}``). On Linux that is ``VmHWM``: the ``ru_maxrss`` a parent
+reads after ``wait4`` includes the forking parent's high-water mark from before
+``exec``, so it measures the test runner, not the worker.
 """
 
 from __future__ import annotations
@@ -67,5 +70,21 @@ def main(path):
                                   seconds=time.perf_counter() - started, outcome=outcome)), flush=True)
 
 
+
+def peak_mb():
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) / 2 ** 10
+    except OSError:
+        pass
+    import resource
+
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss / 2 ** 20 if sys.platform == "darwin" else rss / 2 ** 10
+
+
 if __name__ == "__main__":
     main(sys.argv[1])
+    print(json.dumps(dict(peak_mb=peak_mb())), flush=True)

@@ -100,8 +100,15 @@ def _run_child(cases, tmp_path, limit_seconds=600):
     _, status, usage = os.wait4(proc.pid, 0)
     proc.returncode = status
     timer.cancel()
-    peak = usage.ru_maxrss / 2 ** 20 if sys.platform == "darwin" else usage.ru_maxrss / 2 ** 10
-    return [json.loads(line) for line in out.splitlines() if line.startswith("{")], status, peak
+    rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    # The worker reports its own peak: on Linux the parent's ru_maxrss for a forked
+    # child includes this (pytest) process's resident set from before exec.
+    own = [r["peak_mb"] for r in rows if "peak_mb" in r]
+    if own:
+        peak = own[-1]
+    else:
+        peak = usage.ru_maxrss / 2 ** 20 if sys.platform == "darwin" else usage.ru_maxrss / 2 ** 10
+    return [r for r in rows if "peak_mb" not in r], status, peak
 
 
 @pytest.mark.parametrize("op", CHAIN_OPS)
@@ -265,15 +272,28 @@ REFUSED_IN_0133 = {
 }
 
 
-def test_corpus_export_text_and_nodes_match_0132():
-    from make_separation_0132_golden import corpus
+def _export_tokens(tokens, features=("x0", "x1", "x2")):
+    """The corpus row of make_separation_0132_golden.corpus for stored tokens."""
+    from nsr_engine.node_cost import _export, exported_nodes
 
+    features = list(features)
+    try:
+        text = str(_export(tokens, features, "abs"))
+    except Exception as exc:  # noqa: BLE001 - recorded as the reason, as in the golden
+        text = f"!{type(exc).__name__}"
+    return dict(tokens=tokens, nodes=exported_nodes(tokens, features, "abs"), text=text)
+
+
+def test_corpus_export_text_and_nodes_match_0132():
+    # Export the stored trees rather than re-sampling them: the policy samples
+    # depend on the platform's torch build (checked by the slow test below when
+    # the environment matches); export text and node counts must not.
     golden = json.loads(GOLDEN.read_text())
     node_cost._exported_nodes.cache_clear()
     for name, rows in golden["corpus"].items():
-        for new, old in zip(corpus(name), rows):
+        for old in rows:
+            new = _export_tokens(list(old["tokens"]))
             key = " ".join(old["tokens"])
-            assert new["tokens"] == old["tokens"]
             if key in REFUSED_IN_0133:
                 assert new["nodes"] is None and new["text"] == "!ExportRefused"
                 continue
