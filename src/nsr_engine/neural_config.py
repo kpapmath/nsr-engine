@@ -260,11 +260,53 @@ class SeparationConfig:
     # cp_refine solver (0.13.2): "dense" (0.13.1, dense Jacobian) or
     # "structured" (Gauss-Newton on the normal equations, no dense Jacobian).
     cp_refine_method: str = "dense"
+    # 0.13.3 (throughput): refine new decompositions only in batches whose
+    # index is a multiple of this; 1 refines every batch (0.13.2).
+    cp_refine_every: int = 1
     head_entropy_floor: float = 0.0
     head_entropy_weight: float = 0.05
     collapse_new_rate: float = 0.0
     collapse_batches: int = 5
     training_reward: str = "objective"
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """0.13.3: long runs that survive and keep their results. All off by default.
+
+    Operational only: none of these changes what the search prefers.
+    ``budget_mode="operations"`` changes how the bounded SymPy steps are
+    limited (structure and numeric guards instead of a wall clock), which makes
+    a run replayable on any machine; it is the only field in the fingerprint.
+
+    * ``checkpoint_path``: write the front, history, separability report and
+      diagnostics to this JSON file, and the resumable state to
+      ``checkpoint_path + ".state"``, atomically, every ``checkpoint_every``
+      batches and/or every ``checkpoint_minutes`` minutes.
+    * ``resume_from``: a ``.state`` file (or its JSON path) of the same
+      configuration and data; the run continues from the batch after it.
+    * ``max_memory_mb``: stop sampling when the process's resident memory
+      exceeds this, polish what exists and return the front normally.
+    * ``debug_export_log``: append the tokens of every SymPy export attempt to
+      this file before the attempt starts.
+    """
+
+    checkpoint_path: str | None = None
+    checkpoint_every: int = 0
+    checkpoint_minutes: float = 0.0
+    resume_from: str | None = None
+    max_memory_mb: float | None = None
+    debug_export_log: str | None = None
+    budget_mode: str = "wall"
+
+    @property
+    def any(self) -> bool:
+        return self != RunConfig()
+
+
+# Run fields that never change the search (left out of the fingerprint).
+_OPERATIONAL = ("checkpoint_path", "checkpoint_every", "checkpoint_minutes", "resume_from",
+                "max_memory_mb", "debug_export_log")
 
 
 _ADDED_0132 = {
@@ -274,6 +316,10 @@ _ADDED_0132 = {
                    "collapse_give_up", "child_cache_offer_prob", "child_cache_no_repeat",
                    "log_evidence", "child_select", "child_select_tolerance", "child_round_digits",
                    "child_constant_guard", "child_dedupe", "cp_refine_method"),
+}
+
+_ADDED_0133 = {
+    "separation": ("cp_refine_every",),
 }
 
 _ADDED_0131 = {
@@ -296,6 +342,7 @@ class NeuralDiscoveryConfig:
     context: ContextConfig = field(default_factory=ContextConfig)
     decomposition: DecompositionConfig = field(default_factory=DecompositionConfig)
     separation: SeparationConfig = field(default_factory=SeparationConfig)
+    run: RunConfig = field(default_factory=RunConfig)
 
     @property
     def guided(self) -> bool:
@@ -363,12 +410,20 @@ class NeuralDiscoveryConfig:
                 or any(c not in ("loss", "nodes", "robust") for c in sep.child_select)
                 or sep.child_select_tolerance < 0 or sep.child_round_digits < 1
                 or sep.child_constant_guard < 0
-                or sep.cp_refine_method not in ("dense", "structured")):
+                or sep.cp_refine_method not in ("dense", "structured") or sep.cp_refine_every < 1):
             raise ValueError("invalid separation settings")
         if p.screen_per_constant < 0 or p.train_promote_every < 0:
             raise ValueError("screen_per_constant and train_promote_every must be nonnegative")
         if not 0 <= p.polish_reserve < 1:
             raise ValueError("progressive.polish_reserve must be in [0, 1)")
+        r = self.run
+        if (r.checkpoint_every < 0 or r.checkpoint_minutes < 0
+                or (r.max_memory_mb is not None and not r.max_memory_mb > 0)
+                or r.budget_mode not in ("wall", "operations")
+                or ((r.checkpoint_every or r.checkpoint_minutes) and not r.checkpoint_path)):
+            raise ValueError("invalid run settings: checkpoints need checkpoint_path and a "
+                             "nonnegative cadence, max_memory_mb must be positive, budget_mode "
+                             "'wall' or 'operations'")
         if sep.oracle is not None:
             if (not isinstance(sep.oracle, dict) or set(sep.oracle) != {"rank", "grouping"}
                     or not 1 <= int(sep.oracle["rank"]) <= sep.max_rank
@@ -386,9 +441,14 @@ class NeuralDiscoveryConfig:
         # their dict form and fingerprint.
         if self.separation == SeparationConfig():
             del data["separation"]
+        # 0.13.3: the run section is omitted at its default, so earlier configs
+        # keep their dict form and fingerprint.
+        if self.run == RunConfig():
+            del data["run"]
         # Fields added in 0.13.1 are omitted at their defaults, so earlier
         # configs keep their dict form and fingerprint.
-        for section, names in list(_ADDED_0131.items()) + list(_ADDED_0132.items()):
+        for section, names in (list(_ADDED_0131.items()) + list(_ADDED_0132.items())
+                               + list(_ADDED_0133.items())):
             if section not in data:
                 continue
             for name in names:
@@ -413,7 +473,14 @@ class NeuralDiscoveryConfig:
         return cls(**parts).validate()
 
     def fingerprint(self) -> str:
-        return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode()).hexdigest()[:16]
+        """Hash of the settings that change the search (operational run fields excluded)."""
+        data = self.to_dict()
+        run = data.pop("run", None)
+        if run is not None:
+            run = {k: v for k, v in run.items() if k not in _OPERATIONAL and v != getattr(RunConfig(), k)}
+            if run:
+                data["run"] = run
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def enable(*stages: str, **overrides: Any) -> NeuralDiscoveryConfig:

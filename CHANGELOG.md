@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.13.3
+
+Robustness and throughput for long separation runs. All new options are off
+by default. With them off, and wherever a new guard does not bind, 0.13.2 is
+reproduced token for token (checked against a fixture made by the 0.13.2
+release); the 0.11-0.13.1 paths, defaults and saved configurations are
+unchanged. See
+[docs/separable_discovery.md](docs/separable_discovery.md#robustness-and-throughput-0133).
+
+### Added
+
+- `NeuralDiscoveryConfig.run` (`RunConfig`): atomic checkpoints
+  (`checkpoint_path`, `checkpoint_every`, `checkpoint_minutes`) that do not
+  change the RNG stream; `resume_from`, which gives the same tokens as an
+  uninterrupted run; `max_memory_mb`, a graceful stop with the current
+  front; `debug_export_log`; `budget_mode="operations"` (no wall-clock
+  limits on exports and node counts, a 60 s emergency bound only).
+- `discovery_stats_` reports `stop_reason`, `peak_rss_mb`,
+  `peak_memory_mb` and `export_refusals` by reason; `history[*]` carries
+  `stage_seconds`, `memory_mb` and, when non-zero, `export_refusals`.
+- `nsr_engine.fast_nodes`: exported node counts without SymPy (SymPy
+  fallback for unmodelled constructs; about 78% of a 1,800-tree corpus,
+  median 0.09 ms against 1.2 ms), with a bounded LRU cache. Checked against
+  SymPy on the node-budget tests and 10,000 policy-sampled trees.
+- `SeparationConfig.cp_refine_every` (default 1): refine new CP
+  decompositions only every k batches.
+- `nsr_engine.export_guard`, `nsr_engine.run_state`.
+- Benchmark files: `examples/separable_fix3_*.py` and the pre-registration
+  `docs/separable_fix3_preregistration.md` with hashes.
+
+### Fixed
+
+- Export could allocate tens of gigabytes in mpmath (a large constant in an
+  `exp` or a power) where the time budget could not interrupt it. Constant
+  subtrees are now evaluated in float64 first, and SymPy numbers are bounded
+  in magnitude (2^1100) and precision (256 bits); out-of-range values are
+  refused (`serialization_range`, `constant_subtree_nonfinite`). One tree of
+  the 0.13.2 golden corpus is refused for this reason.
+- Memory that grew with the batch index: delayed-credit traces are stored
+  packed, and search points keep exported text instead of SymPy
+  expressions (the front's expressions are rebuilt, identical).
+- A sampler row whose partial node count timed out is not counted again in
+  the same batch.
+
+### Results
+
+Pre-registered (`docs/separable_fix3_preregistration.md`; runs in
+`docs/separable_fix3_runs/`):
+
+- **Survival: success.** 6/6 runs of the `full` arm returned a front after
+  9 h (`stop_reason="wall_time"`), peak RSS 2,107-3,147 MB (< 4,096), peak
+  physical footprint 534-626 MB. No run died; no memory stop.
+- **Throughput: failure.** Median 193.5 batches in 9 h (registered: >= 1,000):
+  72-80 s per batch with `exp`, 150-191 s with `powC`. Only the two `exp`
+  runs reached 300 batches; their trend ratios are 1.11 and 0.99, while the
+  four `powC` runs slowed visibly (seed 3304: 97 s per batch over batches
+  0-49, 214 s over 150-191). Measured from `history[*].stage_seconds`
+  afterwards: the policy comes to separate most structures (separation
+  rate 0.12-0.17 rising to 0.60-0.89; 5-14 times the child searches and
+  minimax fits per batch), and the stage-2 promotion during training
+  scales with the size of the cache.
+- **No regression: within seed noise.** Re-run of the 0.13.2 compute
+  benchmark, 78 data sets: `full` identical on 68, `child131` on 77; all
+  four Wilcoxon tests p >= 0.24.
+
 ## 0.13.2
 
 All new options are off by default. With them off, 0.13.1 is reproduced

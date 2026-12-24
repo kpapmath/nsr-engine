@@ -176,6 +176,8 @@ class SeparationEnv:
         self.cp_cache = dict(analysis.cache) if analysis is not None else {}
         self.child_cache: dict = {}     # (target, group, budget) -> best (loss, tokens, theta)
         self.resolve_cache: dict = {}   # identical span-constrained re-solves (resolve_cache)
+        self.batch = 0                   # 0.13.3: batch index (cp_refine_every)
+        self.unrefined: set = set()      # cp_cache keys decomposed without refinement
         self.selected_prefixes: set = set()   # 0.13.2: prefix + selected child (no-repeat offers)
         self.offer_rng = np.random.default_rng([seed, 31])   # 0.13.2: cache offer rate
         self.grouping_cache: dict = {}
@@ -660,6 +662,7 @@ class GuidedPolicy(PrefixPolicy):
         node_on = bool(trace is None and cfg is not None and cfg.node_budget and env is not None
                        and env.max_nodes)
         if node_on:
+            from nsr_engine import export_guard
             from nsr_engine.node_cost import NodeCosts, layout_node_cost, partial_nodes
 
             nc = NodeCosts(self.lib.vocab[:len(self.arity)], self.arity, env.pow_domain)
@@ -674,6 +677,10 @@ class GuidedPolicy(PrefixPolicy):
             # time it grows by this many nodes, and when a separation child ends.
             node_stride = max(1, max_nodes // 8)
             next_check = [node_stride] * size
+            # 0.13.3: a row whose partial export timed out is not exported
+            # again; it only grows, and each attempt would spend the time limit
+            # to return the same None (seen: one row, 32 one-second timeouts).
+            stalled = [False] * size
             is_feature = [tok in set(self.feature_names) for tok in self.lib.vocab[:len(self.arity)]]
             n_vocab = len(self.arity)        # output tokens (the start token excluded)
             star = self.lib.token_to_id.get("*")
@@ -721,6 +728,9 @@ class GuidedPolicy(PrefixPolicy):
             """
             if not node_on:
                 return
+            if stalled[i]:
+                node_counter["node_stalled_skips"] = node_counter.get("node_stalled_skips", 0) + 1
+                return
             completion, holes = list(trees[i]), 0
             for e in reversed(stacks[i]):
                 if e.level == EMIT:
@@ -728,8 +738,12 @@ class GuidedPolicy(PrefixPolicy):
                 else:
                     completion.append(f"_q{holes}")
                     holes += 1
+            timeouts = export_guard.REFUSALS["timeout"]
             exact = partial_nodes(tuple(completion), tuple(env.arrays), env.pow_domain)
             if exact is None:
+                if export_guard.REFUSALS["timeout"] != timeouts:
+                    stalled[i] = True
+                    node_counter["node_timeouts"] = node_counter.get("node_timeouts", 0) + 1
                 return
             node_counter["node_corrections"] = node_counter.get("node_corrections", 0) + 1
             delta = exact - nodes[i]
@@ -929,6 +943,7 @@ class GuidedPolicy(PrefixPolicy):
                     node_regions.append(dict(node_regions[i]))
                     frames.append([list(f) for f in frames[i]])
                     next_check.append(next_check[i])
+                    stalled.append(stalled[i])
                 pending_decomp.append(dict(pending_decomp[i]))
                 open_seps.append(list(open_seps[i]))
                 queue = offered[k - cfg.child_samples] if k >= cfg.child_samples else None
@@ -996,6 +1011,7 @@ class GuidedPolicy(PrefixPolicy):
             if node_on:
                 nodes[i], node_regions[i], frames[i] = nodes[w], node_regions[w], frames[w]
                 next_check[i] = next_check[w]
+                stalled[i] = stalled[w]
             stacks[i] = list(clones[w].stack)
             sep.ends[j] = len(trees[i])
             pred, theta, loss, detail = fits[win]
@@ -1670,10 +1686,23 @@ def _decompose(sep: SepState, sep_env: SeparationEnv):
 
     tensor = sep.tensor
     key = (tensor.key(), sep.grouping, sep.rank)
+    c = sep_env.config
+    refine_now = bool(c.cp_refine_iterations) and sep_env.batch % c.cp_refine_every == 0
     cached = sep_env.cp_cache.get(key)
     if cached is not None:
-        return cached
-    c = sep_env.config
+        if not (refine_now and key in sep_env.unrefined):
+            return cached
+        # 0.13.3 (cp_refine_every): decomposed in a batch without refinement;
+        # refined on its first use in a refining batch.
+        sep_env.unrefined.discard(key)
+        variables = list(tensor.variables)
+        G = group_tensor(np.where(tensor.mask, tensor.values, 0.0), variables, sep.grouping)
+        M = group_tensor(tensor.mask, variables, sep.grouping)
+        counter: dict = {}
+        result = _refine(G, M, cached, tensor, sep, sep_env, counter)
+        _count_work(sep_env, counter, None)
+        sep_env.cp_cache[key] = result
+        return result
     variables = list(tensor.variables)
     G = group_tensor(np.where(tensor.mask, tensor.values, 0.0), variables, sep.grouping)
     M = group_tensor(tensor.mask, variables, sep.grouping)
@@ -1691,28 +1720,37 @@ def _decompose(sep: SepState, sep_env: SeparationEnv):
         result = _failed_decomposition(G, M, sep.rank)
         sep_env.cp_cache[key] = result
         return result
-    if c.cp_refine_iterations:
-        from nsr_engine.separable import cp_refine
-
-        t0 = time.perf_counter()
-        before = result.max_error
-        try:
-            refined = cp_refine(G, M, result, iterations=c.cp_refine_iterations,
-                                scale=_grouped_scale(tensor, sep.grouping), counter=counter,
-                                **({"method": c.cp_refine_method} if c.cp_refine_method != "dense" else {}))
-            if np.isfinite(refined.offset) and all(np.isfinite(A).all() for A in refined.raw):
-                result = refined
-            else:
-                raise FloatingPointError("non-finite refined factors")
-        except _NUMERIC_ERRORS as err:
-            _numeric_failure(sep_env, "cp_refine", err)
-        total = sep_env.counter
-        total["cp_refine_calls"] = total.get("cp_refine_calls", 0) + 1
-        total["cp_refine_seconds"] = total.get("cp_refine_seconds", 0.0) + time.perf_counter() - t0
-        if np.isfinite(before) and np.isfinite(result.max_error):
-            total["cp_refine_gain"] = total.get("cp_refine_gain", 0.0) + max(0.0, before - result.max_error)
+    if refine_now:
+        result = _refine(G, M, result, tensor, sep, sep_env, counter)
+    elif c.cp_refine_iterations:
+        sep_env.unrefined.add(key)
     _count_work(sep_env, counter, None)
     sep_env.cp_cache[key] = result
+    return result
+
+
+def _refine(G, M, result, tensor, sep, sep_env, counter):
+    """``cp_refine`` of an ALS result (0.13.1), keeping the input on failure."""
+    from nsr_engine.separable import cp_refine
+
+    c = sep_env.config
+    t0 = time.perf_counter()
+    before = result.max_error
+    try:
+        refined = cp_refine(G, M, result, iterations=c.cp_refine_iterations,
+                            scale=_grouped_scale(tensor, sep.grouping), counter=counter,
+                            **({"method": c.cp_refine_method} if c.cp_refine_method != "dense" else {}))
+        if np.isfinite(refined.offset) and all(np.isfinite(A).all() for A in refined.raw):
+            result = refined
+        else:
+            raise FloatingPointError("non-finite refined factors")
+    except _NUMERIC_ERRORS as err:
+        _numeric_failure(sep_env, "cp_refine", err)
+    total = sep_env.counter
+    total["cp_refine_calls"] = total.get("cp_refine_calls", 0) + 1
+    total["cp_refine_seconds"] = total.get("cp_refine_seconds", 0.0) + time.perf_counter() - t0
+    if np.isfinite(before) and np.isfinite(result.max_error):
+        total["cp_refine_gain"] = total.get("cp_refine_gain", 0.0) + max(0.0, before - result.max_error)
     return result
 
 

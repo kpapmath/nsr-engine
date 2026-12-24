@@ -69,6 +69,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from nsr_engine.export_guard import ExportRefused
 from nsr_engine.freeconst import (
     FREE_CONST_TOKEN as _FREE_CONST_TOKEN,
     PARAM_UNARY_OPS as _PARAM_UNARY_OPS,
@@ -715,6 +716,8 @@ def _warn_convert_skipped(tokens: list[str], exc: BaseException, limit: float) -
         )
     elif isinstance(exc, TimeoutError):
         why = f"exceeded {limit:g}s"
+    elif isinstance(exc, ExportRefused):
+        why = f"was refused ({exc})"
     else:
         why = f"raised {type(exc).__name__}"
     print(
@@ -819,7 +822,9 @@ def _to_sympy_affine(
             if expr is None:
                 return None
             final = sp.Float(b0) + sp.Float(b1) * expr
-    except (TimeoutError, RecursionError) as exc:
+    except (TimeoutError, RecursionError, ExportRefused) as exc:
+        # 0.13.3: a constant subtree out of float64 range is refused before
+        # SymPy builds it (export_guard), as a timeout would have dropped it.
         _warn_convert_skipped(tokens, exc, limit)
         return None
 

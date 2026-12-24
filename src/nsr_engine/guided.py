@@ -26,6 +26,8 @@ from nsr_engine._structure import data_fingerprint, fingerprint, power_of_two, p
 from nsr_engine.discovery import _archive, check_literals, node_count
 from nsr_engine.domain import INVALID, analyze
 from nsr_engine.engine import _time_budget
+from nsr_engine import node_cost
+from nsr_engine.export_guard import budget, counted_timeout, log_attempt
 from nsr_engine.freeconst import fit_theta
 from nsr_engine.pareto import ParetoFront, ParetoPoint
 from nsr_engine.progressive import FitState, Problem, advance, safe_starts, scaled_starts, screen
@@ -155,13 +157,22 @@ class Context:
             scale = self.x_scale.get(name, 1.0)
             return symbol if scale == 1.0 else symbol * sp.nsimplify(1 / scale)
 
-        with _time_budget(2.0):
+        log_attempt("guided", getattr(program, "tokens", ()))
+        started = time.perf_counter()
+        try:
+            return self._export(sp, program, theta, pred, residual, leaf)
+        finally:
+            node_cost.TIMES["export"] += time.perf_counter() - started
+
+    def _export(self, sp, program, theta, pred, residual, leaf):
+        with counted_timeout(), budget(2.0):
             expr = program.to_sympy(theta, leaf, sp, exact=True)
             if self.y_scale != 1.0:
                 expr = sp.nsimplify(self.y_scale) * expr
             text = str(expr)
             check_literals(text)
             restored = sp.sympify(text)
+            self.last_recipe = _ExprRecipe(text, tuple(zip(self.features, self.X_raw.columns)))
             if str(restored) != text:
                 if not (self.config.domain.enabled and self.config.domain.stable_export):
                     raise ValueError("unstable_serialization")
@@ -193,8 +204,11 @@ class Context:
         engine = self.engine
         theta = () if entry.state is None else tuple(map(float, entry.state.theta))
         expr, size, error, worst = self.export(entry.program, theta)
-        return ParetoPoint(
-            equation=str(expr), sympy_expr=expr, complexity=size, mse=error,
+        # 0.13.3: the search keeps a recipe, not the SymPy expression (with
+        # its assumption caches, several GB over thousands of batches); the
+        # final front rebuilds it identically (_ExprRecipe.build).
+        return _SearchPoint(
+            equation=str(expr), sympy_expr=self.last_recipe, complexity=size, mse=error,
             score_metric=engine.score_metric, n_free_consts=entry.program.n_params, theta=theta,
             const_mode=engine.const_mode, worst_row=worst,
             provenance=dict(policy=engine.discovery_mode, seed=engine.random_state,
@@ -207,6 +221,57 @@ class Context:
                             x_scale=None if self.y_scale == 1.0 and set(self.x_scale.values()) == {1.0}
                             else dict(self.x_scale, target=self.y_scale)),
         )
+
+
+class _ExprRecipe:
+    """How an export's expression is rebuilt from its printed text.
+
+    Export parses ``text``, settles it when it reprints differently
+    (stable_export) and renames the positional symbols; the same steps are
+    deterministic, so ``build`` returns the expression export returned.
+    """
+
+    __slots__ = ("text", "names")
+
+    def __init__(self, text, names):
+        self.text, self.names = text, names
+
+    def build(self):
+        sp = require_sympy()
+        restored = sp.sympify(self.text)
+        if str(restored) != self.text:
+            restored = _settle(sp, restored, self.text)
+        return restored.xreplace({sp.Symbol(k): sp.Symbol(v) for k, v in self.names})
+
+    def __getstate__(self):
+        return (self.text, self.names)
+
+    def __setstate__(self, state):
+        self.text, self.names = state
+
+
+class _SearchPoint(ParetoPoint):
+    """A point of the search that keeps its expression as an :class:`_ExprRecipe`.
+
+    ``sympy_expr`` is rebuilt on access (the same expression export returned).
+    """
+
+    @property
+    def sympy_expr(self):
+        value = self.__dict__["_expr"]
+        return value.build() if isinstance(value, _ExprRecipe) else value
+
+    @sympy_expr.setter
+    def sympy_expr(self, value):
+        self.__dict__["_expr"] = value
+
+
+def _rebuild_expressions(points) -> list:
+    """Plain :class:`ParetoPoint` copies of the final points, expressions rebuilt."""
+    from dataclasses import fields as dc_fields
+
+    return [ParetoPoint(**{f.name: getattr(p, f.name) for f in dc_fields(ParetoPoint)})
+            if isinstance(p, _SearchPoint) else p for p in points]
 
 
 def _settle(sp, restored, text, rounds=4):
@@ -875,6 +940,36 @@ class _Health:
         return terms
 
 
+def _pack_trace(trace):
+    """A trace as one pickled ``bytes`` object (decision tensors as numpy
+    arrays: bit-exact, same dtypes)."""
+    import pickle
+    from dataclasses import fields as dc_fields
+
+    decisions = []
+    for d in trace.decisions:
+        packed = {}
+        for f in dc_fields(d):
+            v = getattr(d, f.name)
+            packed[f.name] = ("t", v.detach().numpy().copy()) if isinstance(v, torch.Tensor) else ("v", v)
+        decisions.append((type(d), packed))
+    return pickle.dumps((trace.tokens, decisions, trace.log_prob.detach().numpy().copy(), trace.extra),
+                        protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _unpack_trace(packed):
+    import pickle
+
+    from nsr_engine._neural_policy import Trace
+
+    tokens, decisions, log_prob, extra = pickle.loads(packed)
+    out = []
+    for cls, fields_ in decisions:
+        out.append(cls(**{k: torch.from_numpy(v) if kind == "t" else v
+                          for k, (kind, v) in fields_.items()}))
+    return Trace(tokens, out, torch.from_numpy(log_prob), {}, extra)
+
+
 class _DelayedCredit:
     """0.13.2: feed score gains from later promotions back to their traces.
 
@@ -900,15 +995,22 @@ class _DelayedCredit:
     def remember(self, trace, keys, rewards, batch):
         for i, (key, r) in enumerate(zip(keys, rewards)):
             if math.isfinite(r) and key not in self.store:
-                self.store[key] = (subset(trace, [i]), batch)
+                # 0.13.3: kept packed (numpy copies of the decision tensors).
+                # A trace holds hundreds of tiny tensors; at 1,024 traces their
+                # per-object overhead was over a gigabyte of resident memory.
+                self.store[key] = (_pack_trace(subset(trace, [i])), batch)
         while len(self.store) > self.size:
             self.store.popitem(last=False)
+
+    def trace(self, key):
+        """The stored trace of ``key``, as sampled."""
+        return _unpack_trace(self.store[key][0])
 
     def credit(self, key, delta, batch):
         item = self.store.get(key)
         if item is None or not delta > 0:
             return
-        self.pending.append((item[0], float(delta), batch - item[1]))
+        self.pending.append((_unpack_trace(item[0]), float(delta), batch - item[1]))
         self.stats["credited"] += 1
         self.stats["delta_sum"] += float(delta)
         self.stats["delta_max"] = max(self.stats["delta_max"], float(delta))
@@ -1015,6 +1117,63 @@ def build_policy(engine, config, lib, features, matrix, y, seed):
 
 
 def discover_guided(engine, X, y, config):
+    """Guided search; 0.13.3 run options (checkpoints, resume, memory stop) wrap it."""
+    from nsr_engine import export_guard
+
+    run = config.run
+    previous = export_guard.MODE["budget"]
+    export_guard.MODE["budget"] = run.budget_mode
+    export_guard.set_debug_log(run.debug_export_log)
+    try:
+        return _discover_guided(engine, X, y, config)
+    finally:
+        export_guard.MODE["budget"] = previous
+        export_guard.set_debug_log(None)
+
+
+# Engine attributes a checkpoint keeps with the loop state and the context.
+_ENGINE_STATE = ("policy_", "const_fit_stats_", "_theta_cache", "_programs", "_fit_weights",
+                 "discovery_stats_", "last_trace_")
+
+
+def _new_restart(engine, config, lib, features, fit_matrix, ctx, restart, health, credit):
+    """Policy, generator, optimizer and exploration state of one restart."""
+    e, sep = config.exploration, config.separation
+    seed = engine.random_state + 7919 * restart
+    policy = build_policy(engine, config, lib, features, fit_matrix, ctx.y, seed)
+    engine.policy_ = policy
+    if sep.enabled and sep.log_evidence and ctx.separation is not None:
+        from nsr_engine._guided_policy import set_log_evidence
+
+        evidence = set_log_evidence(policy, ctx.separation.analysis, sep, engine.random_state,
+                                    ctx.separation.counter)
+        if evidence is not None:
+            engine.discovery_stats_["log_evidence"] = evidence
+    generator = torch.Generator().manual_seed(seed)
+    optimizer = torch.optim.Adam(policy.parameters(), lr=engine.lr) if engine.train_policy else None
+    health.policy = policy
+    if credit is not None:
+        credit.clear()
+    buffer = ReplayBuffer(e.replay_size if e.enabled else 0, e.replay_per_band)
+    entropy_weight = (min(max(engine.entropy_weight, e.entropy_min), e.entropy_max)
+                      if e.enabled and e.adaptive_entropy else engine.entropy_weight)
+    rolling = deque(maxlen=e.window)
+    return policy, generator, optimizer, buffer, entropy_weight, rolling
+
+
+def _budget_reason(ctx) -> str:
+    p = ctx.config.progressive
+    if (p.enabled and p.max_solver_evaluations is not None
+            and ctx.work() >= (1.0 - ctx.reserve) * p.max_solver_evaluations):
+        return "work"
+    return "wall_time"
+
+
+def _discover_guided(engine, X, y, config):
+    import random
+
+    from nsr_engine import export_guard, run_state
+
     require_sympy()
     from nsr_engine.discovery import prepare
     from nsr_engine.recorder import CandidateRecorder
@@ -1081,37 +1240,96 @@ def discover_guided(engine, X, y, config):
     p_cfg = config.progressive
     credit = (_DelayedCredit(sep) if sep.enabled and sep.delayed_credit_weight > 0
               and p_cfg.enabled and p_cfg.train_promote_every > 0 else None)
+    # 0.13.3 run options. None of them draws from a random stream or changes
+    # a decision of the search; resume restores every stream exactly.
+    run = config.run
+    refusals = export_guard.snapshot()
+    memory = run_state.MemoryGuard(run.max_memory_mb)
+    stop_reason = None
+    resumed = None
+    start_restart = start_local = 0
+    if run.resume_from:
+        resumed = run_state.read_state(run.resume_from, engine)
+        if (resumed["config_fingerprint"] != config.fingerprint()
+                or resumed["data_fingerprint"] != ctx.data_fp):
+            raise ValueError("resume_from: the checkpoint is of another configuration or data set")
+        ctx = resumed["ctx"]
+        ctx.engine, ctx.config = engine, config
+        for name in _ENGINE_STATE:
+            setattr(engine, name, resumed["engine"][name])
+        loc = resumed["locals"]
+        cache, seen_fp, history, attempts = loc["cache"], loc["seen_fp"], loc["history"], loc["attempts"]
+        rng, iteration, health, credit = loc["rng"], loc["iteration"], loc["health"], loc["credit"]
+        stats = ctx.stats
+        refusals = export_guard.Counter(export_guard.snapshot())
+        refusals.subtract(loc["refusals_total"])
+        start_restart, start_local = loc["restart"], resumed["next_local"]
+        if "analysis" in resumed:
+            analysis = resumed["analysis"]
+        # Elapsed time carries over: wall budgets and ``seconds`` continue.
+        ctx.started = time.perf_counter() - resumed["elapsed"]
+        if ctx.deadline is not None:
+            ctx.deadline = ctx.started + config.progressive.max_wall_seconds
+        torch.set_rng_state(resumed["torch_rng"])
+        np.random.set_state(resumed["numpy_rng"])
+        random.setstate(resumed["python_rng"])
+        engine.discovery_stats_["resumed"] = dict(batches=len(history), elapsed=resumed["elapsed"])
+    checkpoints = dict(count=0, seconds=0.0, last=time.perf_counter())
+    restart = policy = generator = optimizer = buffer = entropy_weight = rolling = None
+
+    def checkpoint(next_local=None, final=False):
+        state = None
+        if not final:
+            state = dict(
+                config_fingerprint=config.fingerprint(), data_fingerprint=ctx.data_fp, ctx=ctx,
+                engine={name: getattr(engine, name, None) for name in _ENGINE_STATE},
+                next_local=next_local, elapsed=time.perf_counter() - ctx.started,
+                torch_rng=torch.get_rng_state(), numpy_rng=np.random.get_state(),
+                python_rng=random.getstate(),
+                locals=dict(cache=cache, seen_fp=seen_fp, history=history, attempts=attempts, rng=rng,
+                            iteration=iteration, restart=restart, health=health, credit=credit,
+                            policy=policy, generator=generator, optimizer=optimizer, buffer=buffer,
+                            entropy_weight=entropy_weight, rolling=rolling,
+                            refusals_total=dict(export_guard.since(refusals))))
+            if ctx.separation is not None and sep.separate:
+                state["analysis"] = analysis
+        points = _archive(x.point for x in cache.values() if x.point is not None)
+        readable = dict(
+            version=1, final=final, batches=len(history), attempts=attempts, unique=len(cache),
+            elapsed=time.perf_counter() - ctx.started, stop_reason=stop_reason,
+            peak_rss_mb=run_state.peak_rss_mb(), front=run_state.front_records(points),
+            history=history, separability=engine.discovery_stats_.get("separability"),
+            diagnostics={k: v for k, v in engine.discovery_stats_.items() if k != "history"},
+            config=config.to_dict(), config_fingerprint=config.fingerprint())
+        checkpoints["seconds"] += run_state.write_checkpoint(run.checkpoint_path, readable, state, engine)
+        checkpoints["count"] += 1
+        checkpoints["last"] = time.perf_counter()
 
     def reward_of(entry, lam):
         error = entry.point.score
         if sep.enabled and sep.training_reward != "objective":
             error = _training_error(ctx, entry, sep.training_reward)
         return -math.log(engine.reward_epsilon + error) - lam * entry.point.complexity
-    for restart in range(restarts):
+    for restart in range(start_restart, restarts):
         if stop:
             break
-        seed = engine.random_state + 7919 * restart
-        policy = build_policy(engine, config, lib, features, fit_matrix, ctx.y, seed)
-        engine.policy_ = policy
-        if sep.enabled and sep.log_evidence and ctx.separation is not None:
-            from nsr_engine._guided_policy import set_log_evidence
-
-            evidence = set_log_evidence(policy, ctx.separation.analysis, sep, engine.random_state,
-                                        ctx.separation.counter)
-            if evidence is not None:
-                engine.discovery_stats_["log_evidence"] = evidence
-        generator = torch.Generator().manual_seed(seed)
-        optimizer = torch.optim.Adam(policy.parameters(), lr=engine.lr) if engine.train_policy else None
-        health.policy = policy
-        if credit is not None:
-            credit.clear()
-        buffer = ReplayBuffer(e.replay_size if e.enabled else 0, e.replay_per_band)
-        entropy_weight = (min(max(engine.entropy_weight, e.entropy_min), e.entropy_max)
-                          if e.enabled and e.adaptive_entropy else engine.entropy_weight)
-        rolling = deque(maxlen=e.window)
         share = (restart + 1) / restarts
         iterations_here = engine.n_iters // restarts + (restart < engine.n_iters % restarts)
-        for local in range(iterations_here):
+        first_local = 0
+        if resumed is not None and restart == start_restart:
+            loc = resumed["locals"]
+            policy, generator, optimizer = loc["policy"], loc["generator"], loc["optimizer"]
+            buffer, entropy_weight, rolling = loc["buffer"], loc["entropy_weight"], loc["rolling"]
+            engine.policy_ = health.policy = policy
+            first_local = start_local
+        else:
+            (policy, generator, optimizer, buffer, entropy_weight,
+             rolling) = _new_restart(engine, config, lib, features, fit_matrix, ctx, restart, health,
+                                     credit)
+        for local in range(first_local, iterations_here):
+            if memory.check_stop():
+                stop, stop_reason = True, "memory"
+                break
             count = engine.batch_size
             if engine.unique_budget is not None:
                 count = min(count, math.ceil(engine.unique_budget * share) - len(cache))
@@ -1119,7 +1337,22 @@ def discover_guided(engine, X, y, config):
                 count = min(count, math.ceil(engine.max_attempts * share) - attempts)
             if count <= 0 or ctx.out_of_budget():
                 stop = ctx.out_of_budget()
+                if stop:
+                    stop_reason = _budget_reason(ctx)
+                elif restart == restarts - 1:
+                    stop_reason = ("unique_budget" if engine.unique_budget is not None
+                                   and len(cache) >= engine.unique_budget else "attempts")
                 break
+            batch_refusals = export_guard.snapshot()
+            # 0.13.3: wall seconds of the batch by stage (diagnostics only).
+            clock = [time.perf_counter()]
+            stage_seconds = {}
+
+            def lap(name):
+                now = time.perf_counter()
+                stage_seconds[name] = stage_seconds.get(name, 0.0) + now - clock[0]
+                clock[0] = now
+            nodes_before = node_cost.TIMES.copy()
             env = Environment(ctx.arrays, ctx.n, ctx.arity, engine.pow_domain,
                               domain_masks=d.enabled and d.generation_masks,
                               feature_forbidden=forbidden,
@@ -1134,16 +1367,23 @@ def discover_guided(engine, X, y, config):
                 full = rng.random(count) < e.curriculum_full_probability
                 env.depth_limits = [engine.max_depth if f else min(engine.max_depth, max(1, depth))
                                     for f in full]
+            if ctx.separation is not None:
+                ctx.separation.batch = iteration
             trace = policy.sample(count, engine.max_len, engine.max_depth,
                                   engine.search_max_free_consts, generator, env)
             engine.last_trace_ = trace
+            lap("sample")
             lam = float(engine.lambda_grid[iteration % len(engine.lambda_grid)])
             for info in env.infos:
                 ctx.rejections["generation"]["domain_masked_leaves"] += info.domain_masked
                 ctx.rejections["generation"]["domain_unavoidable"] += info.domain_unavoidable
             fresh = []
             fps = []
+            memory_hit = False
             for i, key in enumerate(trace.tokens):
+                if key not in cache and memory.check_stop():
+                    memory_hit = True
+                    break
                 attempts += 1
                 if key not in cache:
                     entry = Entry(key, fingerprint(key, ctx.arity), attempts)
@@ -1177,12 +1417,19 @@ def discover_guided(engine, X, y, config):
                             entry.sampled["child_losses"])
                     fresh.append(entry)
                 fps.append(cache[key].fingerprint)
+            if memory_hit:
+                # 0.13.3: stop sampling; the evaluated structures stay in the
+                # cache and go to the reserved polish.
+                stop, stop_reason = True, "memory"
+                break
+            lap("evaluate")
             p = config.progressive
             if p.enabled and p.within_batch:
                 valid = [x for x in fresh if x.point is not None]
                 chosen = choose(valid, _stage_count(len(valid), p.stage_fractions[0], p.stage_min[0])
                                 if valid else 0, config, rng)
                 promote(ctx, chosen, p.stage_iterations[0], 1)
+            lap("promote")
             rewards, base_rewards, novelty, aux_rewards = [], [], [], []
             previous_structures = len(seen_fp)
             for i, (key, fp) in enumerate(zip(trace.tokens, fps)):
@@ -1214,11 +1461,13 @@ def discover_guided(engine, X, y, config):
             extra_terms = health.loss_terms(env) if sep.enabled else None
             if credit is not None:
                 extra_terms = _combine_terms(extra_terms, lambda _replay: credit.terms(policy))
+            lap("rewards")
             metrics = _update(engine, policy, optimizer, trace, rewards, entropy_weight,
                               replay_trace, e.replay_weight if e.enabled else 0.0,
                               extra=extra_terms,
                               kinds=health.kinds(env.infos) if sep.enabled and sep.rank_baseline
                               and env.infos else None)
+            lap("update")
             if e.enabled and buffer.size:
                 band_width = max(1, engine.max_nodes // 4)
                 for i, (key, fp, r) in enumerate(zip(trace.tokens, fps, base_rewards)):
@@ -1248,8 +1497,9 @@ def discover_guided(engine, X, y, config):
                                 # The replay buffer keeps the improved reward too.
                                 buffer.offer(x.fingerprint, reward_of(x, lam),
                                              x.point.complexity // max(1, engine.max_nodes // 4),
-                                             credit.store[x.key][0])
+                                             credit.trace(x.key))
                     metrics["delayed_credit"] = dict(credit.stats)
+            lap("train_promote")
             # Diversity and collapse diagnostics.
             n = len(trace.tokens)
             new_structures = len(seen_fp) - previous_structures
@@ -1276,6 +1526,13 @@ def discover_guided(engine, X, y, config):
                 seconds=time.perf_counter() - ctx.started,
                 invalid=dict(engine.discovery_stats_["invalid"]),
             )
+            batch_refused = export_guard.since(batch_refusals)
+            if batch_refused:
+                metrics["export_refusals"] = batch_refused
+            lap("diagnostics")
+            stage_seconds.update({f"nodes_{k}": v - nodes_before.get(k, 0.0)
+                                  for k, v in node_cost.TIMES.items() if v - nodes_before.get(k, 0.0)})
+            metrics["stage_seconds"] = {k: round(v, 4) for k, v in stage_seconds.items()}
             if sep.enabled:
                 infos = env.infos or []
                 metrics.update(
@@ -1324,10 +1581,18 @@ def discover_guided(engine, X, y, config):
                 elif mean > e.high_novelty:
                     entropy_weight = max(e.entropy_min, entropy_weight / e.entropy_factor)
                 metrics["rolling_new_structure_rate"] = mean
+            metrics["memory_mb"] = round(memory.sample(), 1)
             history.append(metrics)
             if engine.on_iteration is not None:
                 engine.on_iteration(engine, iteration, metrics.copy())
             iteration += 1
+            if run.checkpoint_path and (
+                    (run.checkpoint_every and iteration % run.checkpoint_every == 0)
+                    or (run.checkpoint_minutes and time.perf_counter() - checkpoints["last"]
+                        >= 60 * run.checkpoint_minutes)):
+                checkpoint(local + 1)
+    if stop_reason is None:
+        stop_reason = "batches"
 
     entries = list(cache.values())
     p = config.progressive
@@ -1350,6 +1615,7 @@ def discover_guided(engine, X, y, config):
     points = _archive(x.point for x in entries if x.point is not None)
     if not p.enabled and engine.refine_constants:
         points = _baseline_refine(ctx, cache, points)
+    points = _rebuild_expressions(points)
     for point in points:
         point.n_const_fits, point.const_fit_seconds = stats.n_fits, stats.seconds
     if ctx.recorder is not None:
@@ -1373,6 +1639,16 @@ def discover_guided(engine, X, y, config):
                 "child_cache_skipped")})),
         export_resettled=stats.extra.get("export_resettled", 0),
         recorder=None if ctx.recorder is None else ctx.recorder.summary(),
+        # 0.13.3: why sampling stopped, the process's peak resident memory and
+        # the exports refused (by reason) in this run.
+        stop_reason=stop_reason, peak_rss_mb=round(run_state.peak_rss_mb(), 1),
+        peak_memory_mb=round(memory.highest, 1),
+        export_refusals=export_guard.since(refusals),
+        **({} if not memory.checks else dict(memory=dict(limit_mb=run.max_memory_mb,
+                                                         checks=memory.checks,
+                                                         highest_mb=round(memory.highest, 1)))),
+        **({} if not run.checkpoint_path else dict(checkpoints=dict(
+            count=checkpoints["count"] + 1, seconds=checkpoints["seconds"]))),
     )
     engine.discovery_report_ = dict(
         config=config.to_dict(), config_fingerprint=config.fingerprint(),
@@ -1391,6 +1667,8 @@ def discover_guided(engine, X, y, config):
                   f"{engine.max_nodes}: {dict(engine.discovery_stats_['invalid'])}")
     front = ParetoFront(points, empty_reason=reason)
     engine._save_front(front, X, y)
+    if run.checkpoint_path:
+        checkpoint(final=True)
     return front
 
 

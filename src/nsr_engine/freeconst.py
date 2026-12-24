@@ -341,19 +341,32 @@ class Program:
 
         ``leaf(token)`` maps a feature token to its sympy expression (so the
         caller decides whether features appear scaled or in raw terms).
+
+        Bounded (0.13.3): every subtree without a feature is evaluated in
+        float64 first, and the export is refused (``ExportRefused``, a
+        ``ValueError`` whose text is the reason) if any such value is not
+        finite; every number SymPy builds is checked against
+        ``export_guard``'s technical bounds. SymPy still builds in-range
+        constants itself, so the exported text is unchanged wherever the
+        export succeeded before.
         """
         from nsr_engine.engine import _sympy_unary_map
+        from nsr_engine.export_guard import check_number, fold_constants
 
         umap = _sympy_unary_map(sp)
         if exact:
             # Numeric division rejects poles, without shifting valid denominators.
             umap["reciprocal"] = lambda a: 1 / a
         th = [1.0] * self.n_params if theta is None else [float(t) for t in theta]
+        fold_constants(self.root, th, exact, self.pow_domain)
 
         def pw(a: Any, b: Any) -> Any:
             return sp.Abs(a) ** b if self.pow_domain == "abs" else a ** b
 
         def rec(node: _Node) -> Any:
+            return check_number(build(node))
+
+        def build(node: _Node) -> Any:
             k = node.kind
             if k == "feat":
                 return leaf(node.op)
@@ -366,7 +379,7 @@ class Program:
             if k == "punary":
                 a = rec(node.children[0])
                 c = sp.Float(th[node.slot], 17) if exact else sp.Float(th[node.slot])
-                return pw(a, c) if node.op == "powC" else sp.exp(c * a)
+                return pw(a, c) if node.op == "powC" else sp.exp(check_number(c * a))
             l, r = rec(node.children[0]), rec(node.children[1])
             if node.op == "+":
                 return l + r
