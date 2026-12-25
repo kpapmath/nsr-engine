@@ -1,4 +1,4 @@
-# Learned separable decomposition (0.13.0, 0.13.1, 0.13.2)
+# Learned separable decomposition (0.13.0-0.13.4)
 
 This opt-in `separation` section of `NeuralDiscoveryConfig` lets the
 hierarchical controller decide to model `ln y` and to split a slot into a
@@ -1121,3 +1121,628 @@ settings were not changed to make it pass.
 * **Domain feedback** into the decoder masks was not implemented; duplicate
   child candidates are dropped, not resampled.
 
+
+## Robustness and throughput (0.13.3)
+
+0.13.3 is an engineering release: long separation runs should survive, and
+run fast enough to search. It does not try to change what the search
+prefers. All new options are off by default. With them off, and wherever a
+new guard does not bind, 0.13.2 is reproduced token for token: sampled
+tokens and log-probabilities, fitted models, and the exported text and node
+counts of a 1,800-tree corpus, against a fixture made by the 0.13.2 release
+(`tests/data/separation_0132_golden.json`, with the one exception below).
+
+### Why
+
+0.13.2 runs of the `full` arm on 19 x 24 x 23 grids died after hours. The
+cause was a free constant of large magnitude reaching SymPy inside an `exp`
+(or a power): mpmath evaluates it at full precision, which can allocate tens
+of gigabytes inside one C call. The SIGALRM time budget cannot interrupt it.
+The runs also slowed and grew in memory with the batch index.
+
+### Stage 1: bounded export
+
+* **Numeric pre-check** (`export_guard.fold_constants`): before SymPy builds
+  anything, every constant-only subtree is evaluated in float64. A
+  non-finite value is refused as `constant_subtree_nonfinite`; a value past
+  2^1100 in magnitude as `serialization_range`. Inside the range SymPy
+  still builds the constants as before, so exported text is unchanged. (The
+  brief suggested inserting `Float(value, 17)` for folded subtrees; that
+  changes the exported text of trees that 0.13.2 printed differently, so it
+  was not done.)
+* **SymPy number guard** (`export_guard.check_number`): every node that
+  `Program.to_sympy` builds is checked; a SymPy number with a binary
+  exponent above 1,100 or more than 256 bits of precision is refused
+  (`serialization_range`). `discovery.check_literals` refuses over-long or
+  out-of-range literals before `sympify`.
+* **Fast node count** (`nsr_engine.fast_nodes`): counts the exported nodes
+  of a token tree without SymPy, by emulating SymPy's automatic evaluation
+  and the print-and-reparse step of the export (`Abs` of `exp`, powers of
+  `Abs`, number distribution over sums, `exp` of sums, fraction combining in
+  `as_numer_denom` and others). Where it meets a construct it does not
+  model it returns None and the count falls back to SymPy. Results are kept
+  in a bounded LRU cache (`node_cost._exported_nodes`, 100,000 entries).
+
+  | Check | Result |
+  |---|---|
+  | Node-budget tests (with `NSR_FAST_NODES_CHECK=1`, every fast count compared to SymPy) | no mismatch |
+  | 10,000 policy-sampled trees (benchmark grammar), fast against SymPy | no mismatch |
+  | Partial trees with holes, development harness | no mismatch; 74-92% counted without SymPy |
+  | Golden corpus, 1,800 trees | 1,398 counted fast (78%), 1 refused |
+  | Time per tree on the corpus, fast / SymPy | median 0.09 / 1.2 ms, mean 0.24 / 12.6 ms |
+
+  One rule (`repeated_base`) stays a fallback: removing it gave one
+  disagreement in about 7,200 trees.
+* **Stalled rows**: a sampler row whose partial node count timed out is not
+  counted again in that batch (counted as `node_stalled_skips`). One
+  development batch had a row time out 32 times, on a partial tree that grew
+  to a 78,080-node SymPy expression (4.9 s each).
+* **Refusals by reason** are counted per run
+  (`discovery_stats_["export_refusals"]`) and per batch
+  (`history[*]["export_refusals"]`, when non-zero): `serialization_range`,
+  `constant_subtree_nonfinite`, `serialization_length`, `timeout` (and
+  `emergency_timeout` in the operations budget mode).
+
+SymPy calls in the search loop, and their bounds:
+
+| Call | Where | Bound in 0.13.3 |
+|---|---|---|
+| `Program.to_sympy` | candidate export, node counts | numeric pre-check, number guard, time budget |
+| `sympify` / reprint (`_settle`) | export, recipes | literal check before `sympify`; time budget |
+| `nsimplify` of power-of-two scales | separation export | exact small rationals only (unchanged) |
+| `eval_sympy_on` | export check against the in-search prediction | runs on an expression that passed the guards |
+| recipe rebuild (`_ExprRecipe.build`) | front points, on access | the same text as the export |
+| `simplify`, `str` (classic path) | 0.11 path | unchanged (`_time_budget`) |
+
+### Stage 2: run options (`NeuralDiscoveryConfig.run`, `RunConfig`)
+
+| Field | Default | Meaning |
+|---|---|---|
+| `checkpoint_path` | None | where to write the checkpoint (a readable JSON and a `.state` pickle) |
+| `checkpoint_every` | 0 | every k batches (0: off) |
+| `checkpoint_minutes` | 0.0 | or every so many minutes (0: off) |
+| `resume_from` | None | a checkpoint to continue from |
+| `max_memory_mb` | None | stop gracefully once memory in use exceeds this |
+| `debug_export_log` | None | append every export and node count attempt, flushed and fsynced, before it runs |
+| `budget_mode` | `"wall"` | `"operations"`: no wall-clock limits on exports and counts, only a 60 s emergency bound |
+
+* Checkpoints are written to a temporary file, fsynced and renamed, so a
+  crash leaves the last complete one. The state is streamed (no in-memory
+  copy) and holds the search context, the policy, the optimizer, the RNG
+  states (torch, numpy, Python) and the loop's locals. Writing one does not
+  draw from any RNG, so a run with checkpoints gives the same tokens as one
+  without (tested).
+* `resume_from` gives the same tokens and the same front as an
+  uninterrupted run (tested), and refuses a checkpoint written under a
+  different configuration (by fingerprint). Elapsed time carries over.
+* The memory stop is checked at the start of each batch and before each new
+  candidate; the run ends with its current front and
+  `stop_reason="memory"`.
+* Every run reports `discovery_stats_["stop_reason"]` (`batches`,
+  `wall_time`, `work`, `unique_budget`, `attempts` or `memory`),
+  `peak_rss_mb` (`ru_maxrss`), and `peak_memory_mb` (the highest memory in
+  use sampled once per batch). On macOS memory in use is the physical
+  footprint: the resident size there also counts freed memory that malloc
+  keeps for reuse (measured: 408 MB resident against 19 MB footprint after
+  freeing a 400 MB array).
+* The run section is omitted from `to_dict()` at its defaults, and the
+  operational fields (paths, cadences, the memory limit, the debug log) are
+  not part of the configuration fingerprint; `budget_mode` is, when not
+  `"wall"`.
+
+### Stage 3: profiling and throughput
+
+Profiles of the `full` arm (suite h seed 1101, `exp, powC, log`, 19 x 24 x
+23, 64% observed, batch 24, 35 free constants) gave, per batch:
+
+| Stage | Seconds per batch |
+|---|---|
+| Sampling (with partial node counts) | 9-58 |
+| Evaluation (constant fits) | 24-29 |
+| Promotion | about 2.5 |
+| In-training promotion (every few batches) | 11-20 |
+| SymPy partial node counts | 4-9 |
+| Exports | 3-6 |
+| `cp_refine` | about 9 |
+
+About 60 s per batch on an idle core: the 30 s target was not met. The
+constant fits alone take 24-29 s per batch and are the search itself, so
+they were not changed. What grew with the batch index was removed:
+
+* **Delayed-credit traces** were kept as torch tensors, about 13,000 small
+  tensors per batch; their per-object overhead grew resident memory by tens
+  of MB per batch. They are now packed into one bytes object per trace
+  (bit-exact; tested by the golden reproduction).
+* **Front and candidate points** held SymPy expressions with their
+  assumption caches. Points now keep the exported text and rebuild the
+  expression on access (`_ExprRecipe`; the rebuilt expression is
+  `srepr`-identical, checked on 108 exports); the returned front holds
+  plain expressions.
+* **Stalled rows** (above) removed the batches with tens of seconds of
+  repeated partial-count timeouts (one development batch: 87 s to 58 s,
+  timeouts 33 to 2).
+* `SeparationConfig.cp_refine_every` (default 1, unchanged): refine new CP
+  decompositions only every k batches, the brief's "every k batches"
+  option for the part that could be thinned. A decomposition found in
+  another batch is refined the first time a refining batch uses it.
+
+The caches that remain grow by a few KB per new structure (`cp_cache`,
+`child_cache`) or are bounded (`resolve_cache` at 4,096 entries, the
+delayed-credit store at 1,024 traces, the node-count LRU at 100,000).
+
+### Stage 4: tests (`tests/test_robustness.py`)
+
+* Export of long chains of each operator in a child process: under 2 s and
+  500 MB (on Linux under an `RLIMIT_AS` of 4 GB); a constant that would blow
+  up is refused, not computed.
+* Fast count against SymPy (node-budget tests, the corpus, 10,000 sampled
+  trees), a fallback case, the LRU cache.
+* Unchanged behaviour: the 0.13.2 golden fixture (needs the fixture's
+  platform and `OMP_NUM_THREADS=1`).
+* Checkpoints do not change tokens; resume equals an uninterrupted run;
+  resume refuses another configuration; the memory stop; `stop_reason`;
+  the operations budget; the debug log; refusals per run.
+* `NSR_SOAK=1`: 600 batches with flat seconds per batch and bounded memory.
+
+### Deviations from the brief
+
+* Folded constants are not re-inserted as `Float(value, 17)` (exported
+  text would change); the float64 fold is a check only.
+* One tree of the 1,800-tree corpus is now refused (`serialization_range`;
+  a constant subtree past 2^1100) where 0.13.2 exported it.
+* The time budgets of the export and the node counts stay wall-clock by
+  default, so results stay machine dependent as in 0.13.2;
+  `budget_mode="operations"` replaces them with a 60 s emergency bound.
+* The 30 s per batch target was not met (above).
+
+### Measured results (0.13.3)
+
+Pre-registered in `docs/separable_fix3_preregistration.md` (hashes in
+`.sha256`), run 2026-12-23/24 on a 4-core macOS machine, 4 processes at a
+time; outputs and the analysis in `docs/separable_fix3_runs/`.
+
+**Survival: success.** Each run uses the `full` arm on a planted suite-h
+target (19 x 24 x 23, 64% observed), cap 100, with a 9 h budget.
+
+| Seed | Unary | Batches | s/batch | Peak RSS (MB) | Peak footprint (MB) | Stop | Best E | Nodes (planted) |
+|---|---|---|---|---|---|---|---|---|
+| 3301 | exp | 364 | 80 | 3,074 | 617 | wall_time | 0.153 | 67 (49) |
+| 3302 | exp | 407 | 72 | 2,665 | 559 | wall_time | 0.449 | 52 (48) |
+| 3303 | exp, powC | 153 | 191 | 2,107 | 534 | wall_time | 0.0137 | 86 (53) |
+| 3304 | exp, powC | 192 | 152 | 3,144 | 626 | wall_time | 0.0069 | 71 (46) |
+| 3305 | exp, powC, log | 195 | 150 | 2,628 | 569 | wall_time | 0.0356 | 85 (41) |
+| 3306 | exp, powC, log | 192 | 152 | 3,147 | 618 | wall_time | 0.0085 | 98 (48) |
+
+All six returned a front and none died. Peak RSS stayed under 4 GB, and the
+memory stop (3,500 MB of footprint) never fired. Checkpoints were written 38
+to 46 times per run, costing 290-550 s per run in total. Seed 3304 refused
+297 exports: 252 `serialization_range`, 26 `constant_subtree_nonfinite`,
+17 `timeout` and 2 `serialization_length`. In 0.13.2 those exports could
+end in an out-of-memory error.
+
+**Throughput: failure.**
+* **Batches:** the median is 193.5 batches in 9 h, against a registered
+  minimum of 1,000.
+* **Trend, `exp` runs:** only these two runs reached 300 batches. Their
+  trend ratios are 1.11 and 0.99 (median 1.05).
+* **Trend, `powC` runs:** these four slowed during the run. Seed 3304 took
+  97 s per batch over batches 0-49 and 214 s over batches 150-191.
+* **The trend rule:** the frozen analysis script requires a ratio for all
+  six runs, so it reports `trend_ok=False`. The preregistration text asks
+  only for runs with at least 300 batches, and under that reading the two
+  ratios pass. The throughput failure holds either way.
+* **Where the time went:** the runner's `batches.jsonl` leaves out
+  per-stage seconds, but every batch's `history[*].stage_seconds` is in
+  each run's final `checkpoint.json`. Each batch still adds about 24 new
+  structures, so the growth is in the cost per structure. Three stages
+  account for it (first 30 against last 30 batches, seed 3303: 106 to
+  232 s per batch):
+  * `sample`, +46 s: the policy comes to separate nearly every
+    structure. The separation rate rises from 0.12-0.17 to 0.60-0.89 in
+    the four `powC` runs (0.16 to 0.23 and 0.53 with `exp` alone), and
+    child searches per batch rise from 14-24 to 95-186. Each search gets
+    cheaper (1.4 to 0.3-0.7 s, through the child cache), but not fast
+    enough to offset the extra searches.
+  * `evaluate`, +40 s: separated structures need one absolute-minimax LP
+    fit per group. A profile of seed 3303 resumed at batch 152 shows about
+    330 such fits per batch, against 18 at the start, and 8 times the
+    solver steps. Evaluating a structure goes from 0.9-2.0 s to 2.9-4.0 s.
+  * `train_promote`, +34 s on average: every fourth batch promotes
+    `ceil(stage_fractions[1] * n)` of all n valid stage-1 structures in the
+    cache. Its cost therefore grows linearly with the run: 40-90 s to
+    160-217 s per promoting batch with `powC`, about 25-50 s per 1,000
+    cached structures. This term grows in every arm.
+
+  Node counts and exports explain little of it: in seed 3304, partial
+  SymPy counts took 3.4 s per batch and exports 5.2 s per batch.
+
+**No regression: within seed noise.** This re-ran the 0.13.2 compute-matched
+benchmark on 78 data sets.
+
+| Arm / cap | Identical E | Median d (pp) | Wilcoxon p |
+|---|---|---|---|
+| full / 60 | 68 | 0.0 | 0.24 |
+| full / 100 | 68 | 0.0 | 0.28 |
+| child131 / 60 | 77 | 0.0 | 0.32 |
+| child131 / 100 | 77 | 0.0 | 0.32 |
+
+The 0.13.2 primary contrast (`full` - `child131`) stays a tie. At cap 60
+the median difference is -2.28 pp (p = 0.47), against 0.13.2's -2.28 pp
+(p = 0.73). At cap 100 it is -0.49 pp (p = 0.94), against 0.13.2's
++0.47 pp (p = 0.76).
+
+### Limitations (0.13.3)
+
+* **Too slow to search long.** At 1.2-3 minutes per batch, a 9 h run gives
+  150-400 batches. The constant fits are the floor. The `powC` grammars
+  get slower as the run goes on, because the policy learns to separate
+  almost every structure (more child searches and minimax fits), and
+  because the stage-2 promotion during training scales with the size of
+  the cache (see "Where the time went" above).
+* **Memory still grows slowly**, through caches that are bounded or small
+  per entry (about 6 MB per batch of footprint early in a run).
+* **The fast count covers about 78%** of exported trees; the rest still go
+  through SymPy under a wall-clock budget.
+
+## Throughput, export-first fitting, size targets, refit (0.13.4)
+
+0.13.3 survived 9-hour separation runs but completed only 216-280 of 2,500
+requested batches, refused thousands of fitted formulas at export, and left
+fronts below 60 nodes thin. 0.13.4 adds options for each of these, all off by
+default. With them off, 0.13.3 is reproduced token for token (the 0.13.2 and
+0.13.3 golden and reproduction tests pass unchanged), and the 0.11-0.13.2
+paths, defaults and saved configurations are unchanged: every new section and
+field is left out of `to_dict` and the fingerprint at its default.
+
+### Stage 1: throughput (`NeuralDiscoveryConfig.throughput`)
+
+**Timer table.** Every guided fit reports exclusive seconds per stage in
+`discovery_stats_["timers"]["table"]` (and by full section path in
+`["paths"]`), and every batch in `history[*]["timers"]`. Rows: `sampling`,
+`cp_targets`, `child_search`, `child_search_lp`, `fit_starts`, `fit_lp`,
+`fit_least_squares`, `fit_line_search`, `fit_jacobian`, `fit_other`,
+`export_guard`, `node_count_fast`, `node_count_sympy`, `export`, `promote_other`,
+`train_promote_other`, `policy_update`, `rewards`, `diagnostics`, `polish`,
+`checkpoint`, `separability_analysis`, `setup`, `report`, and `other`, the
+wall time outside every section (tested below 5% of wall). `history[*]
+["cpu_seconds"]` is the process CPU time since the fit started.
+
+`ThroughputConfig(enabled=True)` changes only how constants are fitted during
+the search; every exported score is still the all-row error.
+
+* `fit_rows` (1,500): search-time fits (screens, promotions during the
+  search and training) evaluate residuals and Jacobians on a fixed subset of
+  the training rows, always including the rows of the smallest and largest
+  target. The final promotions (polish) and every export use all rows. In
+  0.13.3, `const_fit_rows` (`active_rows`) only seeded the LP's constraint
+  set: the loss, the Jacobian and the constraint-generation check used every
+  row on every path (screens, promotions, the child search, the polish). So
+  the brief's "confirm active_rows on every path" did not hold. This option is
+  the fix.
+* `halving` / `halving_keep` (0.5 / 0.5): successive halving over each group
+  of fits (a batch's screens, each promotion round). Every fit runs half its
+  iterations, the better half by loss (ties by order) runs the rest, and the
+  others stop. This is a rank rule over the batch, not an error threshold.
+* A cache of parameter-free subtrees per fitting problem: the values of
+  feature-only subtrees (`exp(x2)`, `x0*x1`, ...) are computed once per fit
+  instead of at every residual and Jacobian evaluation. It is bit-identical
+  (tested), and it is the per-structure "compiled residual" in this
+  interpreter. A cache across fits was not kept: at about 7,000 rows it would
+  hold several hundred MB over a run.
+* `lp_presolve` (`True`): `False` turns HiGHS presolve off on the step LPs,
+  about 15-20% faster on these small LPs. The optimum is the same; at a
+  degenerate vertex the step can differ, so this is not bit-exact.
+* The LP setup was already vectorized (one `column_stack` per LP). About 70%
+  of LP time is the HiGHS solve itself and about 20% `linprog`'s own input
+  handling, which was left alone.
+* CP decompositions were already cached per (target tensor, grouping, rank)
+  for the whole run (0.13.0). The hit rate is now reported in
+  `history[*]["child_search"]["cp_cache_hit_rate"]`.
+* `RunConfig.workers` (1): fits of a batch's new structures and promotion
+  rounds run in a pool of worker processes. Starts are seeded from each
+  structure's tokens, so a fit depends only on its structure and the data, and
+  results are merged in submission order. `workers=1` and `workers=2` give the
+  same front and tokens (tested). Needs `throughput.enabled`. It is left out of
+  the fingerprint like the other operational run fields.
+* Checkpoints: the time of each checkpoint is reported in
+  `discovery_stats_["checkpoints"]` and in the `checkpoint` row.
+
+### Stage 2: do not fit unexportable formulas (`NeuralDiscoveryConfig.exportable`)
+
+* `range_checks`: the export guard's float64 check of every constant-only
+  subtree (`export_guard.exportable_constants`, which folds the same values
+  as export) runs on every start before fitting, on every line-search trial
+  and least-squares proposal, and after each fitting round. A refused trial
+  counts as invalid, so the accepted constants stay inside the guard's range.
+  A structure with no start in range is refused before any fit call, with the
+  reason export would give (`serialization_range`,
+  `constant_subtree_nonfinite`).
+* `max_invalid_starts` (3): after this many invalid starts of one start
+  family (`default`, `scaled`, `safe`, `shrink`, ...), the remaining starts
+  of that family are skipped for this structure.
+* Reported in `discovery_stats_["refused"]`: refusals by reason and stage
+  (`prefit`, `export`, `promotion`), seconds and counts on refused
+  candidates, invalid starts per unique structure, and the check counters
+  (`range_starts`, `range_trials`, `range_proposals`, `skipped_starts`).
+
+Deviations from the brief:
+
+* **No sampling mask was added.** In free-constant mode every constant-only
+  subtree contains a `C`, whose value is unknown at sampling time, so no token
+  choice makes an overflow *certain*. Parameter-free constant subtrees were
+  already masked by the domain section's generation masks. A mask could only
+  encode a threshold on the start values, which the brief excludes.
+* **Box projection is a feasibility test of the line search**, not a fixed
+  box. The guard's range is a property of whole subtrees (for example
+  `exp(exp(C))` overflows from about `C = 6.56`), not of single constants, so
+  no box on the constants matches it. Rejecting trials outside the range
+  keeps every accepted step inside it (tested with a tighter stand-in range).
+* The invalid-start cut counts starts per start family, because the safe
+  starts come last and must still be tried.
+
+### Stage 3: reproducible runs (`RunConfig.budget_mode="work"`)
+
+`"work"` removes the wall clock from every decision inside a batch:
+
+| Budget | `"wall"` (default) | `"work"` |
+|---|---|---|
+| Fit deadlines (`progressive.max_wall_seconds`) in screens, promotions and the polish | wall clock | none; the solver-evaluation budget (`max_solver_evaluations`) and iteration counts decide |
+| The polish reserve | share of the wall budget | share of the work budget |
+| Export (SymPy, 2 s) and exported node counts (2 s) | `SIGALRM` budgets | operation-bounded; a 60 s emergency bound only, counted as `emergency_timeout` |
+| Child search | iteration and sample counts (unchanged) | same |
+| HiGHS `time_limit` (60 s) | far backstop beside an iteration cap | same (an emergency bound) |
+| `progressive.max_wall_seconds` | ends the search | checked between batches only: `stop_reason="wall_safety"` |
+
+Checkpoint timing (`checkpoint_minutes`) and the memory stop do not change
+the search. The same seed under `"work"` gives the same front and tokens
+with and without CPU contention (tested with one busy process per core).
+
+### Stage 4: size targets (`SeparationConfig.size_targets`)
+
+`size_targets=(0.4, 0.6, 0.8, 1.0)` (default `()`: off; needs `node_budget`):
+
+* Every sampled row draws a level from the fractions, from its own random
+  stream (seeded by the run seed and batch), so the policy's generator is
+  unchanged. Its node cap is `round(f * max_nodes)`. The node masks use it in
+  place of `max_nodes`.
+* The policy sees `f` at every decision: `tanh(W f)` is added to the state
+  of every token and head step (a `Linear(1, hidden)` created after all other
+  parameters, so their initialization is unchanged).
+* Credit per level: the elite threshold, the dense all-valid baseline and the
+  0.13.2 rank baselines are taken within each level.
+* Children: the minimum child room stays a share of the caller's
+  `max_nodes`, so a split that does not fit a small budget is refused by the
+  existing SEPARATE mask rather than producing 1-3 token children.
+* Reported in `discovery_stats_["front_by_size"]` for every guided fit: for
+  each level (or 0.4/0.6/0.8/1.0 when the option is off), the front points
+  within the budget and the best fitting-row error. With the option on, also
+  the structures first sampled at each level, how many were valid, and their
+  mean size.
+
+### Stage 4b: returned formulas (`NeuralDiscoveryConfig.front`)
+
+Both checks run after the polish, on the training rows only. The search's
+tokens and rewards are the same with them on or off (tested).
+
+* `edge_check`: for every input and each end of its range, the outermost
+  whole levels holding at least `edge_fraction` (5%) of the rows are held out
+  (two levels of a 23-level grid input). The point's constants are refitted
+  from their search values on the other rows (`edge_iterations` steps), and
+  the held-out rows are scored with the search objective. The point's edge
+  score is the largest held-out error (`provenance["edge"]`). With
+  `edge_tiebreak`, `ParetoFront.best(max_nodes)` returns, among the points
+  within a relative `edge_tolerance` (2%) of the best error under the cap,
+  the one with the lowest edge score. Nothing else is reordered, and the
+  score never enters the reward.
+* `round_digits`: every printed constant of a point is rounded to that many
+  significant digits. A second candidate is the constants rounded, the
+  constants the formula is affine in re-solved exactly (the minimax LP of the
+  safe starts), `round_iterations` refit steps, and a second rounding. The
+  better candidate replaces the point if its error is within a relative
+  `round_tolerance` (2%) of the unrounded error. Otherwise the point is kept
+  unrounded and flagged (`provenance["rounding"]`: digits, errors before and
+  after, method, flag). The returned expression reproduces the reported
+  error (tested).
+* `discovery_stats_["front_checks"]` summarizes both, with their solver work
+  counted apart from the search's. Saved fronts carry both in the
+  `provenance` column.
+
+### Stage 5: refitting a front point (`refit_point`)
+
+Every front point of a guided fit carries the record of its search in
+`provenance["search"]`: the full `NeuralDiscoveryConfig.to_dict()`, its
+fingerprint, the data fingerprint, the column names, and the engine settings
+that fitting and export read. Saved fronts keep it in the `provenance`
+column.
+
+```python
+from nsr_engine import refit_point
+
+front = model.fit(X_train, y_train)
+point = front.best(100)
+refit = refit_point(point, X_train, y_train, iterations=100)   # the search's config
+info = refit.provenance["refit"]   # status, iterations, loss before/after, config fingerprint
+```
+
+`refit_point` continues from the point's constants with its own feature and
+target scales, and exports exactly as the search did. Pass `config=` only to
+change the settings on purpose: refitting with a different config can fail
+where the search succeeded. For example, `stable_export=False` where the
+search used `True` gives `unstable_serialization` on points that exported
+fine. A refit whose export fails returns the original point unchanged, with
+`provenance["refit"]["status"] == "export_failed"` and the reason; nothing is
+raised. `NSREngine.refit_point` is the same function.
+
+### Stage 6: tests (`tests/test_throughput.py`)
+
+The timer table adds up to the wall time with `other` under 5%; nested
+sections are charged exclusively. Overflowing constant subtrees are refused
+before any iteration, LP, Jacobian or least-squares call, and exportable
+structures fit exactly as without the checks. Line-search trials never leave
+the range, and the invalid-start cut works per family. The subtree cache is
+bit-identical. Work mode gives identical fronts under CPU contention and with
+1 or 2 workers; the wall limit is a safety stop between batches. Size targets
+give front points at every level, and with them off the policy has no size
+input. Refits with the stored config never fail on points that exported, a
+failing refit returns the original point flagged, and saved fronts keep the
+record. The edge check leaves the search unchanged and only reorders ties;
+edge masks hold out whole outer levels; rounded constants reproduce the
+reported error within the tolerance. The planted rank-3 recovery at
+19 x 24 x 23 and 100 nodes runs with `NSR_PLANTED_RECOVERY=1`, as in 0.13.2.
+
+### Profile before and after (development seed 1101, 50 batches)
+
+The brief's configuration: the 0.13.3 `full` arm, suite h seed 1101
+(`exp, powC, log`, 19 x 24 x 23, 64% observed, batch 24, 35 free constants,
+`max_nodes=100`), 50 batches. Before is 0.13.3 with the timers. After is
+Stages 1-2 (`throughput.enabled`, `lp_presolve=False`, `exportable.enabled`,
+`budget_mode="work"`), measured before the subtree cache was added. The
+shares are of the timed seconds. The machine was shared (load 20-70), so the
+CPU seconds are the comparable measure. Pilot data, not registered:
+`docs/separable_fix4_runs/pilot_profiles/`.
+
+| Row | Before (0.13.3) | After (Stages 1-2) |
+|---|---|---|
+| CPU seconds per batch (mean of 50) | 109.6 | 47.1 |
+| ... batches 1-10 / 41-50 | 68.7 / 129.6 | 36.2 / 58.6 |
+| Projected batches in 9 h on one core | about 300 | about 690 |
+| `fit_least_squares` | 19.1% | 5.7% |
+| `fit_lp` | 16.3% | 13.5% |
+| `fit_line_search` (residuals) | 14.2% | 2.2% |
+| `sampling` | 10.6% | 22.1% |
+| `fit_jacobian` | 8.7% | 1.4% |
+| `child_search_lp` | 7.3% | 12.3% |
+| `node_count_sympy` | 6.2% | 13.8% |
+| `export` | 4.6% | 10.6% |
+| `cp_targets` | 4.6% | 8.7% |
+| `fit_starts` | 4.2% | 1.8% |
+| Attempts / unique / valid unique | 1,200 / 1,154 / 883 | 1,200 / 1,156 / 884 |
+
+Constant fitting went from 63% of the time to 25%. What remains is the
+structure search around it: sampling with its SymPy partial node counts,
+child-search LPs, exports and CP targets. Stages 1-2 do not touch these, and
+together they now take about 70%. Cost per batch still grows with the batch
+index.
+
+### Measured results (0.13.4)
+
+Pre-registered in `docs/separable_fix4_preregistration.md` (version 2;
+hashes in `separable_fix4_preregistration.sha256`; version 1 was withdrawn
+when the brief changed, and its six runs are kept unread in
+`separable_fix4_runs_v1_withdrawn/`). The registration declares the
+deviations from the brief:
+
+* every arm runs 30 batches of 24 under `budget_mode="work"`;
+* throughput is projected from CPU seconds per batch (`9 h / mean`), not
+  measured over 9 hours, because the shared 4-core machine had neither the
+  540 core-hours nor a meaningful wall clock;
+* the data are 10 new suite-h seeds (4401-4410; 19 x 24 x 23, 64% observed,
+  planted within 60 nodes for even seeds and 100 for odd) and 3 suite-d
+  controls.
+
+There were 79 runs, none failed, and every run's peak resident memory was
+under 1 GB (largest 974 MB). Results: `docs/separable_fix4_runs/`, analysis
+`analysis.json` (`examples/separable_fix4_analysis.py`).
+
+**Primary 1, throughput: met as registered, with a caveat.** Median projected
+batches in 9 h (median CPU seconds per batch):
+
+| Arm | Projected batches | CPU s / batch |
+|---|---|---|
+| `full133` (0.13.3) | 1,864 | 17.5 |
+| `s1` (Stage 1) | 2,334 | 13.9 |
+| `s12` (Stages 1-2) | 2,321 | 14.0 |
+| `s124` (+ size targets) | 3,155 | 10.3 |
+
+All the Stage 1-2 arms exceed 1,000, but so does the 0.13.3 baseline. With
+the benchmark grammar (`exp log sin cos sqrt square`, no `powC`) and only 30
+batches, a batch is much cheaper than in the brief's 9-hour runs, and the
+mean misses the later, costlier batches. On the brief's own configuration
+the 50-batch profile above projects about 690 batches (from about 300), so
+**the brief's target of 1,000 batches in 9 hours on that configuration is
+not met.** Stages 1-2 make a batch 1.25x (benchmark) to 2.3x (brief
+configuration) cheaper.
+
+**Primary 2, test error: Stages 1-2 no loss; Stage 4 failed.** Median test
+max relative error of the validation-selected point (10 seeds):
+
+| Arm | Cap 60 | Cap 100 |
+|---|---|---|
+| `full133` | 20.9% | 16.5% |
+| `s1` | 20.2% | 15.6% |
+| `s12` | 23.9% | 19.2% |
+| `s124` | 36.2% | 36.2% |
+| `s124_frozen` | 33.8% | 27.1% |
+| `s124_oracle` | 43.7% | 43.7% |
+| `s124_edge` (4b) | 36.2% | 36.2% |
+
+Paired Wilcoxon tests, Holm-corrected over six:
+
+| Contrast | Wins / losses | Median d (pp) | p | Holm p |
+|---|---|---|---|---|
+| `s124` - `s12`, cap 60 | 2 / 8 | +7.37 | 0.084 | 0.42 |
+| `s124` - `s12`, cap 100 | 1 / 9 | +11.32 | 0.0039 | **0.023** |
+| `s1` - `full133`, cap 60 | 4 / 6 | +1.29 | 0.77 | 1.0 |
+| `s1` - `full133`, cap 100 | 5 / 5 | -1.07 | 0.63 | 1.0 |
+| `s12` - `full133`, cap 60 | 4 / 6 | +1.71 | 0.77 | 1.0 |
+| `s12` - `full133`, cap 100 | 3 / 7 | +1.83 | 0.49 | 1.0 |
+
+* Stages 1-2: no significant loss at either cap (criterion met). The
+  differences are seed noise; the fronts differ because the fits do.
+* **Stage 4: not met, and worse.** At equal batches, size targets lose
+  significantly at cap 100 (+11.3 pp) and do not gain at cap 60.
+
+**Primary 3, recovery: 0/10 in every arm**, including the true-grouping arm.
+
+**Success criteria:**
+
+| Criterion | Result |
+|---|---|
+| Stages 1-2: ≥ 1,000 projected batches and no loss | Met on the registered benchmark; the brief's configuration projects about 690 |
+| Stage 4: gain at 60 without a loss at 100 | Not met: a significant loss at cap 100 |
+| Controls: no regression | Not met: against `full133`, `s12` loses 2 of 3 control sets at cap 100 (wins all 3 at cap 60); `s124` loses 2/3 at cap 60 and 3/3 at cap 100 |
+
+**Secondary.**
+
+* Stage 2, as registered: `serialization_range` refusals fell by a median
+  of 40% (`s1` to `s12`), not the targeted 90%. Time on refused candidates
+  was at most 0.7% of wall time in every `s12` run (target < 5%: met).
+  Invalid starts per unique structure fell from 3.9 (`full133`) to 2.2
+  (`s12`). The cap-100 selection was the same in `s1` and `s12` in 1 of 10
+  seeds. Exploratory: by stage, refusals after fitting (export and
+  promotion) were already rare, 21 in all ten `s1` runs and 28 in all ten
+  `s12` runs. Almost all counted refusals come from SymPy node counts
+  during sampling, before any fit, which Stage 2 does not address. The
+  remaining after-fit refusals are probably SymPy's exact-number checks
+  (`check_number`), which the float64 pre-check cannot see (not verified).
+* Size levels (`s124`): about 175 structures were sampled per level, and
+  the median front had 5.5-6 points within each level. The best
+  fitting-row error within 0.6 x `max_nodes` was 34.8% (`s124`) against
+  21.0% (`s12`). Exploratory: the mean sampled size rose with the budget
+  in only some seeds (29.8 / 46.6 / 52.5 / 60.2 nodes for seed 4402) and
+  not at all in others (25 / 30 / 25 / 25 for seed 4401). In 30 batches the
+  policy did not learn to use larger budgets, and only a quarter of the
+  samples had the full budget, so the arm had fewer large structures than
+  `s12`. The size-conditioned arms show no benefit within this budget.
+* Trained vs frozen (`s124` - `s124_frozen`): 5 / 5 at both caps (p 0.77,
+  0.63). True grouping (`s124_oracle` - `s124`): 5 / 5 at both caps (p 0.56).
+* Arm 4b: the edge score of `ParetoFront.best(100)` ranged from 0.18 to
+  0.79. The tie-break did not change the chosen point in any seed.
+* Rounded constants (median test error, cap 100, 3 / 4 significant digits;
+  unrounded in parentheses): `full133` 16.9% / 16.6% (16.5%), `s12` 23.5%
+  / 20.1% (19.2%), `s124` 42.6% / 36.6% (36.2%).
+* CP cache hit rate: median 66-68% in every arm. Untimed wall time: 0.0%.
+
+### Limitations (0.13.4)
+
+* **Still too slow on the brief's configuration.** About 690 projected
+  batches in 9 hours, not 1,000. The remaining cost is structure search:
+  SymPy partial node counts in sampling, exports and child-search LPs. A
+  wider fast node count and cheaper child searches are the next levers.
+* **Size targets did not help** at 30 batches and hurt at cap 100. They
+  may need far more batches, or a schedule that keeps most samples at the
+  full budget. Neither was tested here.
+* **Most export refusals happen before fitting** (node counts during
+  sampling), so Stage 2's pre-fit checks remove little of them.
+* **The benchmark is short.** 30 batches cannot show the learning effects
+  a 9-hour run would, and the trained and frozen policies tie.

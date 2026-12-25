@@ -141,9 +141,11 @@ that are removed from scoring.
 | `-` | Elementwise subtraction. |
 | `*` | Elementwise multiplication; non-finite products become NaN. |
 | `/` | Elementwise division; denominator values with `abs(x) < 1e-9` become NaN. |
+| `pow` | Opt-in (0.10.0). `abs(a) ** b` with `pow_domain="abs"` (the default), or `a ** b` with `a <= 0` → NaN under `pow_domain="positive"`; `0 ** negative` and non-finite results become NaN. |
 
-These four binary functions are the complete binary function library. They are
-enabled by default and can be selected with `binary_ops` or `--binary-ops`.
+The four arithmetic functions are enabled by default; `pow` is opt-in. These
+five are the complete binary function library, selected with `binary_ops` or
+`--binary-ops`.
 
 ### Unary functions
 
@@ -174,9 +176,11 @@ enabled by default and can be selected with `binary_ops` or `--binary-ops`.
 | `arctanh` | Opt-in | `arctanh(clip(x, -1 + 1e-7, 1 - 1e-7))` |
 | `sigmoid` | Opt-in | `1 / (1 + exp(-clip(x, -50, 50)))` |
 
-This is the complete unary function library understood by the evaluator. The
-opt-in functions are available through `NSREngine(unary_ops=[...])` and
-`--unary-ops`. Restricted-domain functions guard or transform their inputs,
+This is the complete fixed-constant unary function library understood by the
+evaluator. The opt-in functions are available through
+`NSREngine(unary_ops=[...])` and `--unary-ops`. Two further unary tokens carry
+a fitted free constant and need `const_mode="free"` or `"both"`: `powC`
+(`abs(a) ** C`) and `expC` (`exp(C * a)`). Restricted-domain functions guard or transform their inputs,
 and overflow-prone functions convert non-finite results to NaN.
 
 ### Terminal functions
@@ -210,6 +214,12 @@ expression are then scored with `score_metric`. Supported metrics are:
 | `"mbd"` | `abs(mean(prediction - y))` | Lower is better. |
 | `"r2"` | `1 - SSE / SST` | Higher is better. |
 | `"adjusted_r2"` | `1 - (1 - r2) * (n - 1) / (n - p - 1)`, with `p=1` for the generated expression | Higher is better. |
+| `"minimax"` | `(max(residual) - min(residual)) / 2`: the worst-case error once the intercept sits at the residuals' mid-range | Lower is better. |
+| `"lp"` | `(mean(abs(residual)^q))^(1/q)` with `q = metric_q` (default 8), a smooth max | Lower is better. |
+| `"max_rel"` | `max(abs(expm1(-residual)))`: max relative error of `exp(prediction)` against `exp(y)`, for a log-target fit | Lower is better. |
+| `"max_abs_relative"` | Max absolute relative error on the raw non-zero targets, as a fraction. Uses the relative discovery path (`const_mode="free"`, no standardization, affine reward or boosting) | Lower is better. |
+
+Further metrics can be added with `nsr_engine.register_metric`.
 
 For constant targets, R squared returns `1.0` for a perfect fit and `0.0`
 otherwise. For MAPE, `eps` is a small denominator guard for zero-valued

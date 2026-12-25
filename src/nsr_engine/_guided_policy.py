@@ -45,6 +45,7 @@ from nsr_engine._neural_policy import Decision, PrefixPolicy, Trace
 from nsr_engine.dataset_encoder import DatasetEncoder, Summary
 from nsr_engine.domain import Builder
 from nsr_engine.freeconst import compile_prefix, count_params
+from nsr_engine.timers import section, timed
 
 N_COND = 10
 DECODER, CONTROLLER, RANK, GROUPING, SPLIT, EMIT = 0, 1, 2, 3, 4, -1
@@ -62,6 +63,7 @@ class GuidedDecision(Decision):
     aux: torch.Tensor | None = None            # head features (rank: (B, R, 2); grouping: (B, G, 3))
     cand: torch.Tensor | None = None           # grouping membership (B, G, K, F)
     link: torch.Tensor | None = None           # FORK: source row per clone; JOIN: winner row
+    size: torch.Tensor | None = None           # 0.13.4: node budget / max_nodes per row (B,)
 
 
 @dataclass
@@ -176,6 +178,8 @@ class SeparationEnv:
         self.cp_cache = dict(analysis.cache) if analysis is not None else {}
         self.child_cache: dict = {}     # (target, group, budget) -> best (loss, tokens, theta)
         self.resolve_cache: dict = {}   # identical span-constrained re-solves (resolve_cache)
+        self.batch = 0                   # 0.13.3: batch index (cp_refine_every)
+        self.unrefined: set = set()      # cp_cache keys decomposed without refinement
         self.selected_prefixes: set = set()   # 0.13.2: prefix + selected child (no-repeat offers)
         self.offer_rng = np.random.default_rng([seed, 31])   # 0.13.2: cache offer rate
         self.grouping_cache: dict = {}
@@ -219,6 +223,7 @@ class Environment:
     z_center: np.ndarray | None = None
     z_scale: np.ndarray | None = None
     max_nodes: int | None = None              # exported-node cap (node-aware budgets)
+    row_budgets: list | None = None           # 0.13.4 size targets: node budget per sampled row
 
 
 def _summary_vector(target: np.ndarray | None, parent: np.ndarray, z: np.ndarray):
@@ -497,6 +502,12 @@ class GuidedPolicy(PrefixPolicy):
                 lookup = feature_ids.new_full((len(lib.vocab),), -1)
                 lookup[feature_ids] = torch.arange(n_features, device=feature_ids.device)
                 self.register_buffer("feature_lookup", lookup, persistent=False)
+        # 0.13.4 size targets: the row's node budget (a fraction of max_nodes)
+        # enters every step's state. Created last, so the other parameters are
+        # initialized exactly as without it.
+        self.size_embed = None
+        if self.separation is not None and getattr(self.separation, "size_targets", ()):
+            self.size_embed = nn.Linear(1, hidden)
 
     # -- helpers ------------------------------------------------------------
     HEAD_MODULES = {"rank": ("rank_head", "rank_aux"), "grouping": ("group_query", "group_phi", "group_aux"),
@@ -660,10 +671,16 @@ class GuidedPolicy(PrefixPolicy):
         node_on = bool(trace is None and cfg is not None and cfg.node_budget and env is not None
                        and env.max_nodes)
         if node_on:
+            from nsr_engine import export_guard
             from nsr_engine.node_cost import NodeCosts, layout_node_cost, partial_nodes
 
             nc = NodeCosts(self.lib.vocab[:len(self.arity)], self.arity, env.pow_domain)
             max_nodes = int(env.max_nodes)
+            # 0.13.4 size targets: each row's node cap is its episode budget; the
+            # minimum child room stays a share of the caller's max_nodes, so a
+            # tight budget refuses a split rather than make tiny children.
+            row_cap = (list(map(int, env.row_budgets)) if env.row_budgets is not None
+                       else [max_nodes] * size)
             min_leaf = nc.min_leaf
             min_nodes = max(min_leaf, math.ceil(cfg.min_child_room * max_nodes)) \
                 if cfg.min_child_room > 0 else min_leaf
@@ -674,10 +691,19 @@ class GuidedPolicy(PrefixPolicy):
             # time it grows by this many nodes, and when a separation child ends.
             node_stride = max(1, max_nodes // 8)
             next_check = [node_stride] * size
+            # 0.13.3: a row whose partial export timed out is not exported
+            # again; it only grows, and each attempt would spend the time limit
+            # to return the same None (seen: one row, 32 one-second timeouts).
+            stalled = [False] * size
             is_feature = [tok in set(self.feature_names) for tok in self.lib.vocab[:len(self.arity)]]
             n_vocab = len(self.arity)        # output tokens (the start token excluded)
             star = self.lib.token_to_id.get("*")
             node_counter = sep_env.counter if sep_env is not None else {}
+        # 0.13.4 size targets: per-row budget fraction seen by the policy.
+        sizes = None
+        if (trace is None and self.size_embed is not None and env is not None
+                and env.row_budgets is not None and env.max_nodes):
+            sizes = [float(b) / float(env.max_nodes) for b in env.row_budgets]
         clones: dict = {}      # clone row -> Clone
         searches: dict = {}    # waiting parent row -> Search
         pending_forks: list = []
@@ -721,6 +747,9 @@ class GuidedPolicy(PrefixPolicy):
             """
             if not node_on:
                 return
+            if stalled[i]:
+                node_counter["node_stalled_skips"] = node_counter.get("node_stalled_skips", 0) + 1
+                return
             completion, holes = list(trees[i]), 0
             for e in reversed(stacks[i]):
                 if e.level == EMIT:
@@ -728,8 +757,12 @@ class GuidedPolicy(PrefixPolicy):
                 else:
                     completion.append(f"_q{holes}")
                     holes += 1
+            timeouts = export_guard.REFUSALS["timeout"]
             exact = partial_nodes(tuple(completion), tuple(env.arrays), env.pow_domain)
             if exact is None:
+                if export_guard.REFUSALS["timeout"] != timeouts:
+                    stalled[i] = True
+                    node_counter["node_timeouts"] = node_counter.get("node_timeouts", 0) + 1
                 return
             node_counter["node_corrections"] = node_counter.get("node_corrections", 0) + 1
             delta = exact - nodes[i]
@@ -777,7 +810,7 @@ class GuidedPolicy(PrefixPolicy):
             return 0 if e.level == EMIT else nc.leaf(*ctx_of(e))
 
         def node_slack_of(i, slot_regions):
-            slack = max_nodes - nodes[i] - sum(node_need(e) for e in stacks[i])
+            slack = row_cap[i] - nodes[i] - sum(node_need(e) for e in stacks[i])
             for r in slot_regions:
                 if r in node_regions[i]:
                     pending = sum(node_need(e) for e in stacks[i] if r in e.regions)
@@ -929,6 +962,10 @@ class GuidedPolicy(PrefixPolicy):
                     node_regions.append(dict(node_regions[i]))
                     frames.append([list(f) for f in frames[i]])
                     next_check.append(next_check[i])
+                    stalled.append(stalled[i])
+                    row_cap.append(row_cap[i])
+                if sizes is not None:
+                    sizes.append(sizes[i])
                 pending_decomp.append(dict(pending_decomp[i]))
                 open_seps.append(list(open_seps[i]))
                 queue = offered[k - cfg.child_samples] if k >= cfg.child_samples else None
@@ -996,6 +1033,7 @@ class GuidedPolicy(PrefixPolicy):
             if node_on:
                 nodes[i], node_regions[i], frames[i] = nodes[w], node_regions[w], frames[w]
                 next_check[i] = next_check[w]
+                stalled[i] = stalled[w]
             stacks[i] = list(clones[w].stack)
             sep.ends[j] = len(trees[i])
             pred, theta, loss, detail = fits[win]
@@ -1325,6 +1363,8 @@ class GuidedPolicy(PrefixPolicy):
                     if self.conditioned:
                         group.cond = torch.tensor(np.array(cvec), dtype=torch.float32)
                         group.cond_features = torch.tensor(np.array(cfeat), dtype=torch.float32)
+                    if sizes is not None:
+                        group.size = torch.tensor([sizes[i] for i in ids], dtype=torch.float32)
                     yield group
 
         def force_cached(group, rows, level):
@@ -1372,6 +1412,8 @@ class GuidedPolicy(PrefixPolicy):
                 group.aux = torch.tensor(np.array(auxes), dtype=torch.float32)
             if head == GROUPING:
                 group.cand = torch.tensor(np.array(cands), dtype=torch.float32)
+            if sizes is not None:
+                group.size = torch.tensor([sizes[i] for i in ids], dtype=torch.float32)
             return group
 
         for group in next_groups():
@@ -1406,12 +1448,16 @@ class GuidedPolicy(PrefixPolicy):
                 continue
             cond = getattr(group, "cond", None)
             cond_features = getattr(group, "cond_features", None)
+            state_in = states[1 if head else level][rows]
+            size_in = getattr(group, "size", None)
+            if size_in is not None and self.size_embed is not None:
+                state_in = state_in + torch.tanh(self.size_embed(size_in[:, None]))
             if head:
-                logits, hidden = self._head_step(head, prev[1][rows], states[1][rows], cond,
+                logits, hidden = self._head_step(head, prev[1][rows], state_in, cond,
                                                  group.aux, group.cand)
             else:
                 logits, hidden = self._step(
-                    level, prev[level][rows], states[level][rows], encoded,
+                    level, prev[level][rows], state_in, encoded,
                     cond, cond_features,
                     None if level else (states[-1][rows], group.parent, group.argument, group.budget),
                 )
@@ -1670,18 +1716,34 @@ def _decompose(sep: SepState, sep_env: SeparationEnv):
 
     tensor = sep.tensor
     key = (tensor.key(), sep.grouping, sep.rank)
-    cached = sep_env.cp_cache.get(key)
-    if cached is not None:
-        return cached
     c = sep_env.config
+    refine_now = bool(c.cp_refine_iterations) and sep_env.batch % c.cp_refine_every == 0
+    cached = sep_env.cp_cache.get(key)
+    hits = "cp_cache_hits" if cached is not None else "cp_cache_misses"
+    sep_env.counter[hits] = sep_env.counter.get(hits, 0) + 1
+    if cached is not None:
+        if not (refine_now and key in sep_env.unrefined):
+            return cached
+        # 0.13.3 (cp_refine_every): decomposed in a batch without refinement;
+        # refined on its first use in a refining batch.
+        sep_env.unrefined.discard(key)
+        variables = list(tensor.variables)
+        G = group_tensor(np.where(tensor.mask, tensor.values, 0.0), variables, sep.grouping)
+        M = group_tensor(tensor.mask, variables, sep.grouping)
+        counter: dict = {}
+        result = _refine(G, M, cached, tensor, sep, sep_env, counter)
+        _count_work(sep_env, counter, None)
+        sep_env.cp_cache[key] = result
+        return result
     variables = list(tensor.variables)
     G = group_tensor(np.where(tensor.mask, tensor.values, 0.0), variables, sep.grouping)
     M = group_tensor(tensor.mask, variables, sep.grouping)
     counter: dict = {}
     try:
-        result = cp_als(G, M, sep.rank, starts=c.als_starts, iterations=c.als_iterations,
-                        lawson=c.lawson_iterations, seed=sep_env.seed + sep.rank, counter=counter,
-                        scale=_grouped_scale(tensor, sep.grouping))
+        with section("cp_als"):
+            result = cp_als(G, M, sep.rank, starts=c.als_starts, iterations=c.als_iterations,
+                            lawson=c.lawson_iterations, seed=sep_env.seed + sep.rank, counter=counter,
+                            scale=_grouped_scale(tensor, sep.grouping))
         if not (np.isfinite(result.offset) and all(np.isfinite(A).all() for A in result.raw)):
             raise FloatingPointError("non-finite CP factors")
     except _NUMERIC_ERRORS as err:
@@ -1691,28 +1753,38 @@ def _decompose(sep: SepState, sep_env: SeparationEnv):
         result = _failed_decomposition(G, M, sep.rank)
         sep_env.cp_cache[key] = result
         return result
-    if c.cp_refine_iterations:
-        from nsr_engine.separable import cp_refine
-
-        t0 = time.perf_counter()
-        before = result.max_error
-        try:
-            refined = cp_refine(G, M, result, iterations=c.cp_refine_iterations,
-                                scale=_grouped_scale(tensor, sep.grouping), counter=counter,
-                                **({"method": c.cp_refine_method} if c.cp_refine_method != "dense" else {}))
-            if np.isfinite(refined.offset) and all(np.isfinite(A).all() for A in refined.raw):
-                result = refined
-            else:
-                raise FloatingPointError("non-finite refined factors")
-        except _NUMERIC_ERRORS as err:
-            _numeric_failure(sep_env, "cp_refine", err)
-        total = sep_env.counter
-        total["cp_refine_calls"] = total.get("cp_refine_calls", 0) + 1
-        total["cp_refine_seconds"] = total.get("cp_refine_seconds", 0.0) + time.perf_counter() - t0
-        if np.isfinite(before) and np.isfinite(result.max_error):
-            total["cp_refine_gain"] = total.get("cp_refine_gain", 0.0) + max(0.0, before - result.max_error)
+    if refine_now:
+        result = _refine(G, M, result, tensor, sep, sep_env, counter)
+    elif c.cp_refine_iterations:
+        sep_env.unrefined.add(key)
     _count_work(sep_env, counter, None)
     sep_env.cp_cache[key] = result
+    return result
+
+
+@timed("cp_refine")
+def _refine(G, M, result, tensor, sep, sep_env, counter):
+    """``cp_refine`` of an ALS result (0.13.1), keeping the input on failure."""
+    from nsr_engine.separable import cp_refine
+
+    c = sep_env.config
+    t0 = time.perf_counter()
+    before = result.max_error
+    try:
+        refined = cp_refine(G, M, result, iterations=c.cp_refine_iterations,
+                            scale=_grouped_scale(tensor, sep.grouping), counter=counter,
+                            **({"method": c.cp_refine_method} if c.cp_refine_method != "dense" else {}))
+        if np.isfinite(refined.offset) and all(np.isfinite(A).all() for A in refined.raw):
+            result = refined
+        else:
+            raise FloatingPointError("non-finite refined factors")
+    except _NUMERIC_ERRORS as err:
+        _numeric_failure(sep_env, "cp_refine", err)
+    total = sep_env.counter
+    total["cp_refine_calls"] = total.get("cp_refine_calls", 0) + 1
+    total["cp_refine_seconds"] = total.get("cp_refine_seconds", 0.0) + time.perf_counter() - t0
+    if np.isfinite(before) and np.isfinite(result.max_error):
+        total["cp_refine_gain"] = total.get("cp_refine_gain", 0.0) + max(0.0, before - result.max_error)
     return result
 
 
@@ -1748,6 +1820,7 @@ def _count_work(sep_env, counter, n_rows):
     total["child_points"] = total.get("child_points", 0) + counter.get("evaluations", 0) * (n_rows or 0)
 
 
+@timed("child_fit")
 def _child_fit(tokens, support, values, sep_env, env, hint_offset, hints):
     from nsr_engine.progressive import scaled_starts
     from nsr_engine.separable import absolute_minimax
@@ -1943,6 +2016,7 @@ def _cache_update(sep_env, key, items, size):
     sep_env.child_cache[key] = best[:size]
 
 
+@timed("child_search")
 def _search_fit(tokens, support, values, sep_env, env, hint_offset, hints, extra=None):
     """Child-search fit: (inner prediction, inner theta, loss, details).
 
@@ -2155,7 +2229,8 @@ def _copy_decision(d, rows, sel=None, link=None):
     return GuidedDecision(**fields, cond=take(cond), cond_features=take(cf),
                           head=getattr(d, "head", 0), aux=take(getattr(d, "aux", None)),
                           cand=take(getattr(d, "cand", None)),
-                          link=link if link is not None else take(getattr(d, "link", None)))
+                          link=link if link is not None else take(getattr(d, "link", None)),
+                          size=take(getattr(d, "size", None)))
 
 
 def subset(trace: Trace, keep: list[int]) -> Trace:
@@ -2224,7 +2299,7 @@ def merge(traces: list[Trace]) -> Trace:
                                       cond=getattr(d, "cond", None),
                                       cond_features=getattr(d, "cond_features", None),
                                       head=getattr(d, "head", 0), aux=getattr(d, "aux", None),
-                                      cand=getattr(d, "cand", None))
+                                      cand=getattr(d, "cand", None), size=getattr(d, "size", None))
                 copy.rows = d.rows + offset
                 decisions.append(copy)
         tokens.extend(t.tokens)

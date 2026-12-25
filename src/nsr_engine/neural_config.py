@@ -260,11 +260,158 @@ class SeparationConfig:
     # cp_refine solver (0.13.2): "dense" (0.13.1, dense Jacobian) or
     # "structured" (Gauss-Newton on the normal equations, no dense Jacobian).
     cp_refine_method: str = "dense"
+    # 0.13.3 (throughput): refine new decompositions only in batches whose
+    # index is a multiple of this; 1 refines every batch (0.13.2).
+    cp_refine_every: int = 1
     head_entropy_floor: float = 0.0
     head_entropy_weight: float = 0.05
     collapse_new_rate: float = 0.0
     collapse_batches: int = 5
     training_reward: str = "objective"
+    # 0.13.4 Stage 4 (off: empty). Size-conditioned episodes: every sampled
+    # row draws a node budget ``f * max_nodes`` uniformly from these fractions;
+    # the node masks use it, the policy sees ``f`` at every decision, and the
+    # policy-gradient baselines are kept per level. Needs ``node_budget``.
+    size_targets: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """0.13.3: long runs that survive and keep their results. All off by default.
+
+    Operational only: none of these changes what the search prefers.
+    ``budget_mode="operations"`` changes how the bounded SymPy steps are
+    limited (structure and numeric guards instead of a wall clock), which makes
+    a run replayable on any machine; it is the only field in the fingerprint.
+    ``budget_mode="work"`` (0.13.4) goes further: no wall clock decides
+    anything during the search. Exports and node counts are bounded as under
+    ``"operations"``; constant fits have no wall deadline; the search stops on
+    ``progressive.max_solver_evaluations`` (work units) and the polish reserve
+    is a share of that budget only. ``progressive.max_wall_seconds`` is kept
+    as an outer safety stop, checked between batches (``stop_reason
+    "wall_safety"``), so a run it stops is a prefix of the run without it.
+    ``workers`` (0.13.4) fits a batch's candidates in that many processes;
+    under ``budget_mode="work"`` the tokens do not depend on it.
+
+    * ``checkpoint_path``: write the front, history, separability report and
+      diagnostics to this JSON file, and the resumable state to
+      ``checkpoint_path + ".state"``, atomically, every ``checkpoint_every``
+      batches and/or every ``checkpoint_minutes`` minutes.
+    * ``resume_from``: a ``.state`` file (or its JSON path) of the same
+      configuration and data; the run continues from the batch after it.
+    * ``max_memory_mb``: stop sampling when the process's resident memory
+      exceeds this, polish what exists and return the front normally.
+    * ``debug_export_log``: append the tokens of every SymPy export attempt to
+      this file before the attempt starts.
+    """
+
+    checkpoint_path: str | None = None
+    checkpoint_every: int = 0
+    checkpoint_minutes: float = 0.0
+    resume_from: str | None = None
+    max_memory_mb: float | None = None
+    debug_export_log: str | None = None
+    budget_mode: str = "wall"
+    # 0.13.4: processes that fit a batch's candidates (1: in this process).
+    workers: int = 1
+
+    @property
+    def any(self) -> bool:
+        return self != RunConfig()
+
+
+@dataclass(frozen=True)
+class ThroughputConfig:
+    """0.13.4 Stage 1: more search per second. Off by default.
+
+    These change only how constants are fitted during the search, never which
+    structures the policy can sample or how a finished point is scored: every
+    exported score is still the all-row error.
+
+    * ``fit_rows``: fits during the search (screens, within-batch and
+      training-time promotions, start screening) evaluate residuals and
+      Jacobians on a fixed subset of this many training rows (always
+      containing the rows of the smallest and largest target), instead of on
+      all rows. The final promotions (the polish) and every export use all
+      rows. ``None``: all rows.
+    * ``halving``: successive halving over a batch. Each group of fits (the
+      batch's screens, a promotion) first runs this fraction of its
+      iterations; the ``halving_keep`` share with the lowest loss (ties by
+      order) then runs the rest, and the others stop. 0: off.
+    * ``lp_presolve``: HiGHS presolve on the step LPs (``False`` is faster on
+      these small LPs; the optimum is the same, a degenerate vertex may differ).
+    """
+
+    enabled: bool = False
+    fit_rows: int | None = 1500
+    halving: float = 0.5
+    halving_keep: float = 0.5
+    lp_presolve: bool = True
+
+
+@dataclass(frozen=True)
+class ExportableConfig:
+    """0.13.4 Stage 2: do not fit formulas that cannot be exported. Off by default.
+
+    * ``range_checks``: the export guard's float64 check of every constant-only
+      subtree (``export_guard.fold_constants``, the same values export folds)
+      is run on every start before fitting, on every line-search trial and
+      LS proposal, and on the constants after each fitting round. A start or
+      trial the export would refuse counts as invalid, so accepted constants
+      stay inside the guard's range; a structure with no start in range is
+      refused (``serialization_range`` or ``constant_subtree_nonfinite``)
+      before any fit.
+    * ``max_invalid_starts``: after this many invalid starts of one start
+      family (``default``, ``scaled``, ``safe``, ``shrink``, ...) for a
+      structure, its remaining starts of that family are skipped. 0: off.
+    """
+
+    enabled: bool = False
+    range_checks: bool = True
+    max_invalid_starts: int = 3
+
+
+@dataclass(frozen=True)
+class FrontConfig:
+    """0.13.4 Stage 4b: checks of the returned formulas. Off by default.
+
+    Both run after the final polish, on the training rows only, and never
+    touch sampling, fitting or the training reward: the search's tokens are
+    the same with them on or off.
+
+    * ``edge_check``: a leave-edge-out score per front point. For every input
+      and each end of its range, the outermost whole levels holding at least
+      ``edge_fraction`` of the rows are held out, the point's constants are
+      refitted from their search values on the other rows
+      (``edge_iterations`` steps of the search's solver), and the held-out
+      rows are scored with the search objective. The point's score is the
+      largest of these held-out errors (``provenance["edge"]``).
+      ``edge_tiebreak``: :meth:`ParetoFront.best` prefers, among the points
+      whose error is within a relative ``edge_tolerance`` of the best error
+      under the cap, the one with the lowest edge score.
+    * ``round_digits``: rounding-robust final constants. Every printed
+      constant of a point is rounded to this many significant digits. Also
+      tried: the constants rounded, the ones the formula is affine in
+      re-solved exactly, ``round_iterations`` refit steps from there, and the
+      result rounded again. The better of the two replaces the point when
+      its error is within a relative ``round_tolerance`` of the unrounded
+      error; otherwise the point is kept unrounded and flagged
+      (``provenance["rounding"]``).
+    """
+
+    edge_check: bool = False
+    edge_fraction: float = 0.05
+    edge_iterations: int = 30
+    edge_tiebreak: bool = False
+    edge_tolerance: float = 0.02
+    round_digits: int | None = None
+    round_iterations: int = 20
+    round_tolerance: float = 0.02
+
+
+# Run fields that never change the search (left out of the fingerprint).
+_OPERATIONAL = ("checkpoint_path", "checkpoint_every", "checkpoint_minutes", "resume_from",
+                "max_memory_mb", "debug_export_log", "workers")
 
 
 _ADDED_0132 = {
@@ -274,6 +421,15 @@ _ADDED_0132 = {
                    "collapse_give_up", "child_cache_offer_prob", "child_cache_no_repeat",
                    "log_evidence", "child_select", "child_select_tolerance", "child_round_digits",
                    "child_constant_guard", "child_dedupe", "cp_refine_method"),
+}
+
+_ADDED_0133 = {
+    "separation": ("cp_refine_every",),
+}
+
+_ADDED_0134 = {
+    "run": ("workers",),
+    "separation": ("size_targets",),
 }
 
 _ADDED_0131 = {
@@ -296,6 +452,10 @@ class NeuralDiscoveryConfig:
     context: ContextConfig = field(default_factory=ContextConfig)
     decomposition: DecompositionConfig = field(default_factory=DecompositionConfig)
     separation: SeparationConfig = field(default_factory=SeparationConfig)
+    run: RunConfig = field(default_factory=RunConfig)
+    throughput: ThroughputConfig = field(default_factory=ThroughputConfig)
+    exportable: ExportableConfig = field(default_factory=ExportableConfig)
+    front: FrontConfig = field(default_factory=FrontConfig)
 
     @property
     def guided(self) -> bool:
@@ -363,12 +523,39 @@ class NeuralDiscoveryConfig:
                 or any(c not in ("loss", "nodes", "robust") for c in sep.child_select)
                 or sep.child_select_tolerance < 0 or sep.child_round_digits < 1
                 or sep.child_constant_guard < 0
-                or sep.cp_refine_method not in ("dense", "structured")):
+                or sep.cp_refine_method not in ("dense", "structured") or sep.cp_refine_every < 1):
             raise ValueError("invalid separation settings")
         if p.screen_per_constant < 0 or p.train_promote_every < 0:
             raise ValueError("screen_per_constant and train_promote_every must be nonnegative")
         if not 0 <= p.polish_reserve < 1:
             raise ValueError("progressive.polish_reserve must be in [0, 1)")
+        r = self.run
+        if (r.checkpoint_every < 0 or r.checkpoint_minutes < 0
+                or (r.max_memory_mb is not None and not r.max_memory_mb > 0)
+                or r.budget_mode not in ("wall", "operations", "work") or r.workers < 1
+                or ((r.checkpoint_every or r.checkpoint_minutes) and not r.checkpoint_path)):
+            raise ValueError("invalid run settings: checkpoints need checkpoint_path and a "
+                             "nonnegative cadence, max_memory_mb must be positive, budget_mode "
+                             "'wall', 'operations' or 'work', workers >= 1")
+        t = self.throughput
+        if r.workers > 1 and (not t.enabled or self.recorder.enabled):
+            raise ValueError("run.workers > 1 needs throughput.enabled (and no recorder)")
+        if sep.size_targets and (not sep.node_budget or len(set(sep.size_targets)) != len(sep.size_targets)
+                                 or any(not 0 < f <= 1 for f in sep.size_targets)):
+            raise ValueError("separation.size_targets needs node_budget and distinct fractions in (0, 1]")
+        fr = self.front
+        if (not 0 < fr.edge_fraction < 0.5 or fr.edge_iterations < 0 or fr.edge_tolerance < 0
+                or (fr.round_digits is not None and not 1 <= fr.round_digits <= 15)
+                or fr.round_iterations < 0 or fr.round_tolerance < 0
+                or (fr.edge_tiebreak and not fr.edge_check)):
+            raise ValueError("invalid front settings: edge_fraction in (0, 0.5), nonnegative iterations "
+                             "and tolerances, round_digits in 1-15 or None, edge_tiebreak needs edge_check")
+        if self.exportable.max_invalid_starts < 0:
+            raise ValueError("exportable.max_invalid_starts must be nonnegative")
+        if ((t.fit_rows is not None and t.fit_rows < 2) or not 0 <= t.halving < 1
+                or not 0 < t.halving_keep <= 1):
+            raise ValueError("invalid throughput settings: fit_rows >= 2 or None, halving in [0, 1), "
+                             "halving_keep in (0, 1]")
         if sep.oracle is not None:
             if (not isinstance(sep.oracle, dict) or set(sep.oracle) != {"rank", "grouping"}
                     or not 1 <= int(sep.oracle["rank"]) <= sep.max_rank
@@ -386,9 +573,21 @@ class NeuralDiscoveryConfig:
         # their dict form and fingerprint.
         if self.separation == SeparationConfig():
             del data["separation"]
+        # 0.13.3: the run section is omitted at its default, so earlier configs
+        # keep their dict form and fingerprint.
+        if self.run == RunConfig():
+            del data["run"]
+        # 0.13.4: new sections are omitted at their defaults.
+        if self.throughput == ThroughputConfig():
+            del data["throughput"]
+        if self.exportable == ExportableConfig():
+            del data["exportable"]
+        if self.front == FrontConfig():
+            del data["front"]
         # Fields added in 0.13.1 are omitted at their defaults, so earlier
         # configs keep their dict form and fingerprint.
-        for section, names in list(_ADDED_0131.items()) + list(_ADDED_0132.items()):
+        for section, names in (list(_ADDED_0131.items()) + list(_ADDED_0132.items())
+                               + list(_ADDED_0133.items()) + list(_ADDED_0134.items())):
             if section not in data:
                 continue
             for name in names:
@@ -413,7 +612,14 @@ class NeuralDiscoveryConfig:
         return cls(**parts).validate()
 
     def fingerprint(self) -> str:
-        return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode()).hexdigest()[:16]
+        """Hash of the settings that change the search (operational run fields excluded)."""
+        data = self.to_dict()
+        run = data.pop("run", None)
+        if run is not None:
+            run = {k: v for k, v in run.items() if k not in _OPERATIONAL and v != getattr(RunConfig(), k)}
+            if run:
+                data["run"] = run
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def enable(*stages: str, **overrides: Any) -> NeuralDiscoveryConfig:

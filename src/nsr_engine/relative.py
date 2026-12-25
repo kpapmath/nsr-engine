@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from nsr_engine.freeconst import FitStats, Program
+from nsr_engine.timers import timed
 
 ERROR_MODES = ("relative", "stabilized", "absolute")
 
@@ -135,8 +136,12 @@ def _count(stats, key):
 
 _LP_ITERATIONS = 10_000
 _LP_SECONDS = 60.0
+# 0.13.4 (throughput.lp_presolve): extra HiGHS options of the step LPs, set for
+# the duration of a guided fit. Empty: the 0.13.3 options.
+LP_OPTIONS: dict = {}
 
 
+@timed("lp")
 def _step(r, jac, bounds, initial, stats):
     """Constraint generation with full-row separation and bounded fallback."""
     from scipy.optimize import linprog
@@ -157,7 +162,7 @@ def _step(r, jac, bounds, initial, stats):
             # here take under 40 simplex iterations, so a deterministic cap
             # marks the pathological ones as failures independent of machine
             # speed. The wall-clock limit is only a far backstop.
-            options={"maxiter": _LP_ITERATIONS, "time_limit": _LP_SECONDS},
+            options={"maxiter": _LP_ITERATIONS, "time_limit": _LP_SECONDS, **LP_OPTIONS},
         )
         if not result.success or not np.isfinite(result.x).all():
             raise ValueError("LP failed")

@@ -15,6 +15,9 @@ import torch
 from nsr_engine._expr import eval_sympy_on, require_sympy
 from nsr_engine._neural_policy import PrefixPolicy
 from nsr_engine.engine import _time_budget
+from nsr_engine.export_guard import counted_timeout as _counted_timeout
+from nsr_engine.export_guard import budget as _budget
+from nsr_engine.export_guard import log_attempt
 from nsr_engine.freeconst import count_params, fit_theta
 from nsr_engine.pareto import ParetoFront, ParetoPoint
 from nsr_engine.relative import objective_of, signed_relative
@@ -148,11 +151,13 @@ def check_literals(text):
     decimal exponent has billions of digits. Parsing it runs in C code that the
     export time budget cannot interrupt, so it is refused here.
     """
+    from nsr_engine.export_guard import refuse
+
     if len(text) > 32768:
-        raise ValueError("serialization_length")
+        raise refuse("serialization_length")
     for match in _EXPONENT.finditer(text):
         if abs(int(match.group(1))) > 308:
-            raise ValueError("serialization_range")
+            raise refuse("serialization_range")
 
 
 def _export(program, theta, arrays, X, y, cap, objective=None):
@@ -162,7 +167,8 @@ def _export(program, theta, arrays, X, y, cap, objective=None):
         raise ValueError("invalid_domain")
     residual = signed_relative(pred, y, objective)
     # Only generated positional identifiers enter the SymPy parser.
-    with _time_budget(2.0):
+    log_attempt("discovery", getattr(program, "tokens", ()))
+    with _counted_timeout(), _budget(2.0):
         expr = program.to_sympy(theta, sp.Symbol, sp, exact=True)
         text = str(expr)
         check_literals(text)

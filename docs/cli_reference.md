@@ -2,7 +2,8 @@
 
 `nsr-engine` is a Python library, but it ships a runnable end-to-end pipeline
 that can be driven entirely from the command line. This document lists every
-CLI input, its default, and the available options it accepts.
+CLI input, its default, and the available options it accepts. The last section
+covers the separate [pretraining command](#pretraining-command).
 
 For installation and a first run, see the [Quickstart](quickstart.md). For the
 `NSREngine(...)` Python constructor arguments, see the
@@ -26,16 +27,30 @@ python main.py --help
 
 ## Common usage
 
-Run with synthetic data and the default train/test split (`0.8 / 0.2`):
+Run with synthetic data. By default (`--validation-mode none`) the final front
+is fitted on every row and nothing is held out:
 
 ```bash
 python main.py
 ```
 
-Add a validation split (train/test/validation fractions must sum to `1.0`):
+Hold out a chronological test split (`0.8 / 0.2` by default):
 
 ```bash
-python main.py --train-frac 0.7 --test-frac 0.2 --validation-frac 0.1
+python main.py --validation-mode sequential
+```
+
+Add a validation split (train/test/validation fractions must sum to `1.0`;
+`--validation-frac` needs `--validation-mode sequential` or `holdout`):
+
+```bash
+python main.py --validation-mode sequential --train-frac 0.7 --test-frac 0.2 --validation-frac 0.1
+```
+
+Cross-validate with five folds:
+
+```bash
+python main.py --validation-mode k-fold --folds 5
 ```
 
 Fast smoke run with small settings:
@@ -79,9 +94,12 @@ python main.py --no-save-front               # nowhere
 
 | Argument | Default | Available options | Explanation |
 | --- | --- | --- | --- |
-| `--train-frac` | `0.8` | Float in `(0, 1)` | Fraction of rows used for `fit`. |
-| `--test-frac` | `0.2` | Float in `(0, 1)` | Fraction of rows used for final held-out evaluation. |
-| `--validation-frac` | `None` | Float in `(0, 1)` or unset | Optional validation fraction. When set, train/test/validation fractions must sum to `1.0`. |
+| `--validation-mode` | `none` | `none`, `sequential`, `holdout`, `k-fold`, `expanding-window`, `walk-forward`, `blocked-time-series` | Validation strategy. `none` fits the final front on every row. `sequential` is a chronological train/test split; `holdout` is the same split, randomized with `--shuffle`. The other four run `--folds` folds. Aliases such as `kfold`, `expanding` and `blocked` are accepted. See [Validation workflows](methodology.md#validation-workflows). |
+| `--train-frac` | `0.8` | Float in `(0, 1)` | Fraction of rows used for `fit` in `sequential` or `holdout` mode. |
+| `--test-frac` | `0.2` | Float in `(0, 1)` | Fraction of rows used for final held-out evaluation in `sequential` or `holdout` mode. |
+| `--validation-frac` | `None` | Float in `(0, 1)` or unset | Optional validation fraction, accepted only in `sequential` or `holdout` mode. When set, train/test/validation fractions must sum to `1.0`. |
+| `--folds` | `5` | Integer `>= 2` | Number of folds for `k-fold`, `expanding-window`, `walk-forward` and `blocked-time-series`. |
+| `--shuffle` / `--no-shuffle` | `False` | Flag | Shuffle rows before splitting. Used only by `holdout` and `k-fold`; `sequential` and the time-series modes always keep row order. |
 
 ## Engine arguments
 
@@ -96,6 +114,9 @@ python main.py --no-save-front               # nowhere
 | `--max-len` | `15` | Any positive integer | Maximum prefix token sequence length (max expression node count). No upper bound: a candidate too slow to convert to sympy, or nested too deeply for the interpreter's recursion limit, is dropped from the front with a warning rather than failing the run. |
 | `--elite-frac` | `0.05` | Float in `(0, 1]` | Risk-seeking elite quantile fraction. |
 | `--entropy-weight` | `0.005` | Any non-negative float | Entropy bonus weight. Higher values encourage exploration. |
+| `--entropy-floor` | `None` | Non-negative float or unset | Lower bound on the (annealed) entropy coefficient, to guard against policy collapse. Unset means no floor. |
+| `--restarts-per-lambda` | `1` | Any positive integer | Independent policy restarts per lambda. Their candidate pools are combined, so one collapsed run cannot sink a lambda. Costs that multiple of the search time. |
+| `--grad-clip-norm` | `1.0` | Any positive float | Maximum global gradient norm per policy update. |
 | `--hidden-dim` | `128` | Any positive integer | GRU hidden state size. |
 | `--embed-dim` | `32` | Any positive integer | Token embedding size. |
 | `--lr` | `1e-3` | Any positive float | Adam learning rate. |
@@ -104,7 +125,7 @@ python main.py --no-save-front               # nowhere
 | `--cache-prefix` | `"full_pipeline"` | Any string | Cache filename prefix, and the stem of the saved front's filename. |
 | `--front-dir` | `nsr_pareto_front` | Path to a directory | Where the Pareto front CSV is written. Created on demand. |
 | `--save-front` / `--no-save-front` | saving on | flag | Write the reported front to `--front-dir`, one file per front, never overwriting an existing one. `--no-save-front` prints it and writes nothing. |
-| `--binary-ops` | `+,-,*,/` | Subset of `+ - * /` | Comma-separated binary operators. See [Operator tokens](#operator-tokens). |
+| `--binary-ops` | `+,-,*,/` | Subset of `+ - * / pow` | Comma-separated binary operators. `pow` is opt-in. See [Operator tokens](#operator-tokens). |
 | `--unary-ops` | `square,abs,log` | Subset of the [available unary ops](#operator-tokens) | Comma-separated unary operators. |
 | `--const-tokens` | `-1.0,-0.5,0.5,1.0,2.0` | Comma-separated `float(...)`-parseable values | Constant terminal tokens. |
 | `--device` | `"auto"` | `"auto"`, `"cpu"`, `"cuda"`, `"mps"`, or any Torch device string | `"auto"` selects CUDA, then Apple MPS, then CPU. |
@@ -113,7 +134,8 @@ python main.py --no-save-front               # nowhere
 | `--scale-mode` | `zscore` | `zscore`, `scale`, `minmax`, `geometric`, `log`, `none` | How feature columns are scaled. See [Scale mode values](#scale-mode-values). |
 | `--minmax-range` | `0.001,1` | `LO,HI` with `LO < HI` | Target interval of `--scale-mode minmax`. `LO > 0` keeps the column strictly positive. |
 | `--affine-reward` / `--no-affine-reward` | `True` | Flag | Enable or disable least-squares affine scoring. |
-| `--metric`, `--score-metric` | `"mse"` | `"mse"`, `"rmse"`, `"mae"`, `"mape"`, `"mbd"`, `"r2"`, `"adjusted_r2"` | Accuracy metric. See [Score metric values](#score-metric-values). |
+| `--count-affine-wrapper` / `--no-count-affine-wrapper` | `False` | Flag | Charge the affine wrapper `b0 + b1 * (.)` in complexity: `+1` for a non-unit slope, `+1` for a non-zero intercept. Applies only with `--affine-reward`. Turn on for like-for-like complexity against other engines. |
+| `--metric`, `--score-metric` | `"mse"` | `"mse"`, `"rmse"`, `"mae"`, `"mape"`, `"mbd"`, `"r2"`, `"adjusted_r2"`, `"minimax"`, `"lp"`, `"max_rel"`, `"max_abs_relative"` | Accuracy metric. See [Score metric values](#score-metric-values). |
 | `--prefilter-per-complexity` | `16` | Any positive integer | Candidates kept per complexity, ranked by exact score, before SymPy conversion. |
 | `--prefilter-metric` | `exact` | `exact`, `approx` | Score that ranks the prefilter. `exact` scores candidates on the full dataset before truncating, so truncation cannot drop a front member. `approx` is the pre-0.4 behaviour and is kept only for reproducing old runs. |
 | `--exact-prefilter-multiple` | `8` | Positive integer or `none` | Cost guard for `--prefilter-metric exact`: cut the pool to this multiple of `--prefilter-per-complexity` by approximate score before exact scoring. `none` scores the whole pool for an unconditional guarantee. |
@@ -181,8 +203,7 @@ New in 0.10.0. All off by default: without these flags a run is identical to
 | `--n-jobs` | `1` | Positive integer | Threads that fit a batch's new candidates in parallel. Results are identical to `1`. |
 | `--pow-domain` | `"abs"` | `"abs"`, `"positive"` | Base of `pow`/`powC`: `|a|`, or `a` with NaN for `a <= 0`. |
 | `--template` | `None` | Sympy expression | A fixed skeleton with free constants `C` and holes `G1(x1, x2)`, `G2`, ... the policy fills (a bare `Gk` may use every feature). Runs a single fit, no boosting. |
-| `--score-metric` | `"mse"` | also `"minimax"`, `"lp"`, `"max_rel"` | Worst-case metrics: max \|residual\|, the `--metric-q` norm, max relative error. |
-| `--metric-q` | `8` | Float `>= 1` | Exponent `q` of `lp`. |
+| `--metric-q` | `8` | Float `>= 1` | Exponent `q` of `--score-metric lp`. |
 | `--boost-mode` | `"additive"` | `"additive"`, `"multiplicative"`, `"log_multiplicative"` | Boost a sum of terms, a product of factors fitted on the ratio `y / ŷ` (weighted by `ŷ²`), or a sum on `log\|y\|` (one-signed, non-zero target). |
 | `--diversity-bonus` | `0.0` | Non-negative float | Reward bonus for a token structure not yet seen in the lambda run. |
 | `--min-len` | `None` | Positive integer | Minimum sequence length in boosting rounds 2 and later, so a late round cannot return a bare constant. |
@@ -209,16 +230,22 @@ which tokens are active; anything you pass must be a recognized token.
 
 ### Binary operators
 
-| Default | Available options |
-| --- | --- |
-| `+ - * /` | `+`, `-`, `*`, `/` |
+| Token | Default? | Numeric behavior |
+| --- | --- | --- |
+| `+` | default | `a + b` |
+| `-` | default | `a - b` |
+| `*` | default | `a * b` (non-finite → NaN) |
+| `/` | default | `a / b` with `abs(b) < 1e-9` → NaN |
+| `pow` | opt-in (0.10.0) | `abs(a) ** b`, or `a ** b` with `a <= 0` → NaN under `--pow-domain positive`; `0 ** negative` and non-finite results → NaN |
 
-The four arithmetic operators are the complete set the evaluator understands.
+Enable `pow` with `--binary-ops '+,-,*,/,pow'`. Passing an unrecognized binary
+operator raises an error listing the supported set.
 
 ### Unary operators
 
 The three defaults are unchanged. The remaining operators are available on
-opt-in via `--unary-ops`; passing an unrecognized name raises an error listing
+opt-in via `--unary-ops`, as are the free-constant tokens `powC` (`abs(a) ** C`)
+and `expC` (`exp(C * a)`), which need `--const-mode free` or `both`; passing an unrecognized name raises an error listing
 the supported set. Every operator is domain-guarded so invalid inputs produce
 `NaN` (which scoring masks out) rather than crashing.
 
@@ -297,7 +324,33 @@ All metrics are computed on residuals after the optional affine wrapper
 | `"mbd"` | Absolute mean bias deviation. | Lower is better. |
 | `"r2"` | Coefficient of determination. | Higher is better. |
 | `"adjusted_r2"` | Adjusted R squared using one effective predictor, the generated expression. | Higher is better. |
+| `"minimax"` | Worst-case absolute residual (with the intercept at the residuals' mid-range: half their range). | Lower is better. |
+| `"lp"` | `(mean abs(r) ** q) ** (1 / q)` with `q = --metric-q` (default 8): a smooth max. | Lower is better. |
+| `"max_rel"` | Max relative error of `exp(prediction)` against `exp(y)`, for a log-target fit. | Lower is better. |
+| `"max_abs_relative"` | Max absolute relative error on the raw, non-zero targets (either sign), as a fraction. Needs `--const-mode free --no-standardize --no-affine-reward --no-boosting`; see the [neural discovery guide](neural_discovery.md). | Lower is better. |
 
 For `"r2"` and `"adjusted_r2"`, `front.to_frame()` reports the actual metric
 value. Pareto dominance still works correctly by maximizing those metrics
 internally.
+
+## Pretraining command
+
+`python -m nsr_engine.pretrain` runs the optional synthetic pretraining of the
+context-conditioned policy (new in 0.12.0). It trains a context-conditioned
+policy and a context-free one for comparison, saves the first to `--output`,
+writes both reports to the same path with a `.json` suffix, and prints their
+evaluation and final training NLL. Fits never use the checkpoint unless
+`ContextConfig(pretrained=...)` names it; see the
+[neural upgrade guide](neural_upgrade.md).
+
+```bash
+python -m nsr_engine.pretrain --smoke --output ckpt.pt
+```
+
+| Argument | Default | Available options | Explanation |
+| --- | --- | --- | --- |
+| `--output` | required | Path to a file | Where the context-conditioned checkpoint is written; the JSON report goes next to it. |
+| `--smoke` | off | Flag | Short run: 60 training steps and 20 evaluation tasks, instead of 2,000 and 200. |
+| `--steps` | `None` | Any positive integer | Training steps. Overrides the `--smoke` / full default. |
+| `--seed` | `0` | Any integer | Seed for the synthetic tasks and the policies. |
+| `--features` | `2` | Any positive integer | Number of input features in the synthetic tasks. |

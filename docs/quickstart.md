@@ -147,7 +147,9 @@ python main.py --help
 
 ## Full Pipeline CLI Arguments
 
-The CLI exposes data, split, engine, and accuracy-layer options.
+The CLI exposes data, split, engine, and accuracy-layer options. This table
+covers the common ones; the [CLI reference](cli_reference.md) lists every flag
+with its available options.
 
 | Argument | Default | Explanation |
 | --- | --- | --- |
@@ -171,13 +173,18 @@ The CLI exposes data, split, engine, and accuracy-layer options.
 | `--max-len` | `15` | Maximum prefix token sequence length. |
 | `--elite-frac` | `0.05` | Risk-seeking elite quantile fraction. |
 | `--entropy-weight` | `0.005` | Entropy bonus weight. |
+| `--entropy-floor` | `None` | Lower bound on the annealed entropy coefficient; guards against policy collapse. Default: no floor. |
+| `--restarts-per-lambda` | `1` | Independent policy restarts per lambda, candidate pools combined. |
+| `--grad-clip-norm` | `1.0` | Maximum global gradient norm per policy update. |
 | `--hidden-dim` | `128` | GRU hidden state size. |
 | `--embed-dim` | `32` | Token embedding size. |
 | `--lr` | `1e-3` | Adam learning rate. |
 | `--random-state` | `None` | Engine random seed. Defaults to `--seed` when omitted. |
 | `--cache-dir` | `None` | Directory for JSON candidate caches. |
-| `--cache-prefix` | `"full_pipeline"` | Cache filename prefix. |
-| `--binary-ops` | engine default | Comma-separated binary operators. |
+| `--cache-prefix` | `"full_pipeline"` | Cache filename prefix, and the stem of the saved front's filename. |
+| `--front-dir` | `nsr_pareto_front` | Where the Pareto front CSV is written. |
+| `--save-front` / `--no-save-front` | `True` | Write the reported front to `--front-dir`, or only print it. |
+| `--binary-ops` | engine default | Comma-separated binary operators (`+,-,*,/`; `pow` is opt-in). |
 | `--unary-ops` | engine default | Comma-separated unary operators. |
 | `--const-tokens` | engine default | Comma-separated constant tokens. |
 | `--device` | `"auto"` | Torch device string such as `"auto"`, `"cpu"`, or `"cuda"`. |
@@ -186,14 +193,15 @@ The CLI exposes data, split, engine, and accuracy-layer options.
 | `--scale-mode` | `zscore` | `zscore`, `scale`, `minmax`, `geometric`, `log`, or `none`. The middle three keep a strictly positive column positive; `zscore` centers and so does not. |
 | `--minmax-range` | `0.001,1` | Target interval of `--scale-mode minmax`. |
 | `--affine-reward` / `--no-affine-reward` | `True` | Enable or disable least-squares affine scoring. |
-| `--metric`, `--score-metric` | `"mse"` | Score metric passed to `NSREngine`. |
+| `--count-affine-wrapper` / `--no-count-affine-wrapper` | `False` | Charge the affine wrapper's slope and intercept (`+1` each when non-trivial) in complexity. |
+| `--metric`, `--score-metric` | `"mse"` | Score metric passed to `NSREngine`. See [Score metric values](cli_reference.md#score-metric-values). |
 | `--prefilter-per-complexity` | `16` | Candidates kept per complexity, ranked by exact score, before SymPy conversion. |
 | `--prefilter-metric` | `exact` | `exact` truncates on full-dataset scores (front-preserving); `approx` is the pre-0.4 behaviour. |
 | `--exact-prefilter-multiple` | `8` | Caps the exactly-scored pool at this multiple of `--prefilter-per-complexity`; `none` scores everything. |
 | `--boosting` / `--no-boosting` | `True` | Accuracy layer 1, on by default. Fit additive terms by re-running the engine on each round's residual. `--no-boosting` runs a single fit. |
 | `--boosting-max-rounds` | `3` | Hard cap on the number of additive terms. |
 | `--boosting-min-gain` | `0.02` | Minimum relative training-MSE improvement for a round to be kept. |
-| `--term-selection` | `"elbow"` | `elbow` or `min_mse`. Which point of each round's front becomes that round's term. |
+| `--term-selection` | `"elbow"` | `elbow`, `min_mse` or `univariate`. Which point of each round's front becomes that round's term. |
 | `--constant-opt` / `--no-constant-opt` | `False` | Accuracy layer 2. Refit float constants by least squares. |
 | `--refine-max-free-consts` | `12` | Skip constant optimization for expressions with more free constants than this. |
 | `--max-nfev` | `200` | Maximum residual evaluations per least-squares solve. |
@@ -206,6 +214,10 @@ Layer 1 (residual boosting) is on by default; layers 2 and 3 are opt-in. All
 three need the `refine` extra. See the
 [accuracy layers guide](accuracy_layers.md) and the
 [CLI reference](cli_reference.md#accuracy-layer-arguments).
+
+The free-constant, power and template flags (`--const-mode`, `--template`,
+`--boost-mode`, `--pow-domain`, `--metric-q` and others) are listed in the
+[CLI reference](cli_reference.md#free-constants-powers-and-templates).
 
 Validation modes:
 

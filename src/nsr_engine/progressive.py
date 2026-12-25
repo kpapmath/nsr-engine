@@ -24,6 +24,7 @@ import numpy as np
 
 from nsr_engine.freeconst import FitStats, Program, _Node
 from nsr_engine.relative import RELATIVE, _affine, _count, _step
+from nsr_engine.timers import section, timed
 
 _MULTIPLIERS = (1.0, 0.5, 0.25, 0.125)
 
@@ -62,6 +63,13 @@ class Problem:
         self.n = len(self.y)
         self.m = program.n_params
         self.stats = FitStats() if stats is None else stats
+        # 0.13.4 (exportable): the export guard's constant check on starts,
+        # trials and proposals, and a cap on invalid starts per start family.
+        self.range_checks = False
+        self.max_invalid_starts = 0
+        # 0.13.4 (throughput): values of parameter-free subtrees kept between
+        # evaluations (bit-identical); None keeps the 0.13.3 evaluation.
+        self.fixed: dict | None = None
         self.direct = _affine(program.root)
         if active_rows is None or active_rows >= self.n:
             self.initial = np.arange(self.n)
@@ -70,6 +78,23 @@ class Problem:
             self.initial = np.unique(np.r_[self.y.argmin(), self.y.argmax(),
                                            rng.choice(self.n, active_rows, replace=False)])
 
+    def __getstate__(self):
+        # The subtree cache is keyed by node identity: rebuilt after a copy.
+        state = dict(self.__dict__)
+        if state.get("fixed") is not None:
+            state["fixed"] = {}
+        return state
+
+    def refused(self, theta) -> str | None:
+        """The export refusal these constants would get (``range_checks``), else None."""
+        if not self.range_checks or not self.m:
+            return None
+        from nsr_engine.export_guard import exportable_constants
+
+        with section("guard"):
+            return exportable_constants(self.program.root, theta, self.program.pow_domain)
+
+    @timed("residual")
     def loss(self, theta) -> float:
         """Actual all-row maximum relative error, or inf if any row is invalid."""
         _count(self.stats, "residual_evaluations")
@@ -77,7 +102,7 @@ class Problem:
         if not np.isfinite(theta).all():
             return np.inf
         with np.errstate(all="ignore"):
-            pred = self.program.evaluate(self.arrays, theta, self.n)
+            pred = self.program.evaluate(self.arrays, theta, self.n, fixed=self.fixed)
             if pred is None:
                 return np.inf
             residual = pred / self.d - self.t
@@ -85,10 +110,11 @@ class Problem:
             return np.inf
         return float(np.abs(residual).max())
 
+    @timed("jacobian")
     def linearize(self, theta):
         _count(self.stats, "jacobian_evaluations")
         with np.errstate(all="ignore"):
-            pair = self.program.evaluate_jac(self.arrays, theta, self.n)
+            pair = self.program.evaluate_jac(self.arrays, theta, self.n, fixed=self.fixed)
             if pair is None:
                 raise ValueError("invalid parameters")
             pred, jac = pair
@@ -126,6 +152,10 @@ def advance(problem: Problem, state: FitState, iterations: int,
         before = state.loss
         for factor in ((1.0,) if problem.direct else _MULTIPLIERS):
             trial = x + factor * step
+            if problem.range_checks and problem.refused(trial) is not None:
+                # 0.13.4: a step out of the export guard's range is not taken.
+                _count(stats, "range_trials")
+                continue
             value = problem.loss(trial)
             if not np.isfinite(value):
                 _count(stats, "invalid_trials")
@@ -144,6 +174,7 @@ def advance(problem: Problem, state: FitState, iterations: int,
     return state
 
 
+@timed("least_squares")
 def least_squares_proposal(problem: Problem, theta, nfev: int) -> np.ndarray | None:
     """Relative least-squares endpoint used only as a proposal.
 
@@ -186,11 +217,25 @@ def screen(problem: Problem, starts: Sequence[np.ndarray], *, iterations: int,
     scored = []
     invalid = 0
     invalid_labels: dict = {}
+    refusal = None
+    skipped = 0
     for start, label in zip(starts, labels):
         start = np.asarray(start, dtype=np.float64)
         if start.shape != (problem.m,):
             raise ValueError("wrong number of starting constants")
-        value = problem.loss(start)
+        if problem.max_invalid_starts and invalid_labels.get(label, 0) >= problem.max_invalid_starts:
+            # 0.13.4: a run of invalid starts of one family counts as one failure.
+            skipped += 1
+            _count(problem.stats, "skipped_starts")
+            continue
+        reason = problem.refused(start) if problem.range_checks else None
+        if reason is not None:
+            refusal = refusal or reason
+            _count(problem.stats, "range_starts")
+            value = np.inf
+        else:
+            with section("start_eval"):
+                value = problem.loss(start)
         if np.isfinite(value):
             scored.append((value, len(scored), start, label))
         else:
@@ -198,11 +243,17 @@ def screen(problem: Problem, starts: Sequence[np.ndarray], *, iterations: int,
             invalid_labels[label] = invalid_labels.get(label, 0) + 1
             _count(problem.stats, "invalid_starts")
     report = dict(starts=len(starts), invalid_starts=invalid, invalid_by_family=invalid_labels)
+    if skipped:
+        report["skipped_starts"] = skipped
     if not scored:
-        raise ValueError("no finite starting point")
+        # 0.13.4: refused before any fit, for the reason export would give.
+        raise ValueError(refusal if refusal is not None else "no finite starting point")
     scored.sort(key=lambda item: (item[0], item[1]))
     if ls_nfev and problem.m and not problem.direct:
         proposal = least_squares_proposal(problem, scored[0][2], ls_nfev)
+        if proposal is not None and problem.range_checks and problem.refused(proposal) is not None:
+            _count(problem.stats, "range_proposals")
+            proposal = None
         if proposal is not None:
             value = problem.loss(proposal)
             if np.isfinite(value):

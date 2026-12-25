@@ -24,12 +24,20 @@ reports both.
 
 from __future__ import annotations
 
+import time
 from functools import lru_cache
 from typing import Sequence
+
+from nsr_engine.timers import section, timed
 
 # Generic constant values: not 0, 1 or a simple ratio, so SymPy folds nothing
 # by value. Distinct per slot.
 _GENERIC = (0.7316420931, 1.3845172273, 0.4627191881, 2.1713860517, 0.9119358143, 1.7742095523)
+
+
+def generic_theta(n: int) -> list:
+    """The generic constants of node counting, for ``n`` slots."""
+    return [_GENERIC[k % len(_GENERIC)] * (1 + 0.01 * (k // len(_GENERIC))) for k in range(n)]
 
 
 def _sympy():
@@ -50,8 +58,7 @@ def _export(tokens: Sequence[str], features: Sequence[str], pow_domain: str):
     if program is None:
         return None
     sp = _sympy()
-    theta = [_GENERIC[k % len(_GENERIC)] * (1 + 0.01 * (k // len(_GENERIC)))
-             for k in range(program.n_params)]
+    theta = generic_theta(program.n_params)
     expr = program.to_sympy(theta, sp.Symbol, sp, exact=True)
     # Export re-parses the printed form; count what the parser returns. Like
     # export, refuse literals outside float64 range first: parsing them runs in
@@ -63,21 +70,76 @@ def _export(tokens: Sequence[str], features: Sequence[str], pow_domain: str):
     return sp.sympify(text)
 
 
-def exported_nodes(tokens: Sequence[str], features: Sequence[str], pow_domain: str = "abs",
-                   time_limit: float = 2.0) -> int | None:
-    """Exported node count of a complete prefix tree (generic constants).
+@timed("nodes_sympy")
+def _sympy_nodes(tokens, features, pow_domain, time_limit):
+    """The 0.13.2 count: export in SymPy under a time budget; None on failure."""
+    from nsr_engine.export_guard import budget, counted_timeout, log_attempt
 
-    ``None`` for an incomplete tree, or when SymPy exceeds ``time_limit``
-    seconds (as export itself would).
-    """
-    from nsr_engine.engine import _time_budget
-
+    log_attempt("nodes", tokens)
+    started = time.perf_counter()
     try:
-        with _time_budget(time_limit):
+        with counted_timeout(), budget(time_limit):
             expr = _export(tokens, features, pow_domain)
             return None if expr is None else _count(expr)
     except Exception:
         return None
+    finally:
+        kind = ("partial" if any(f.startswith("_q") for f in features)
+                else "child" if "_p" in features else "full")
+        TIMES[f"sympy_{kind}"] += time.perf_counter() - started
+        FAST_STATS[f"sympy_{kind}"] += 1
+
+
+def _nodes(tokens: tuple, features: tuple, pow_domain: str, time_limit: float):
+    """Exported nodes: the fast count where it is known, otherwise SymPy."""
+    from nsr_engine import fast_nodes
+    from nsr_engine.export_guard import ExportRefused
+
+    started = time.perf_counter()
+    try:
+        with section("nodes_fast"):
+            fast = fast_nodes.fast_count(tokens, features, pow_domain)
+    except ExportRefused:
+        TIMES["fast"] += time.perf_counter() - started
+        FAST_STATS["refused"] += 1
+        return None
+    TIMES["fast"] += time.perf_counter() - started
+    if fast is not None:
+        FAST_STATS["fast"] += 1
+        if fast_nodes.CHECK:
+            ref = _sympy_nodes(tokens, features, pow_domain, time_limit)
+            if ref is not None and ref != fast:
+                FAST_STATS["mismatch"] += 1
+                fast_nodes.MISMATCHES.append(" ".join(tokens))
+        return fast
+    FAST_STATS["sympy"] += 1
+    return _sympy_nodes(tokens, features, pow_domain, time_limit)
+
+
+# Fast-path use (0.13.3): counts known without SymPy, counted by SymPy,
+# refused by the constant pre-check, and (with NSR_FAST_NODES_CHECK=1)
+# disagreements with SymPy.
+from collections import Counter as _Counter  # noqa: E402
+
+FAST_STATS: _Counter = _Counter()
+TIMES: _Counter = _Counter()      # seconds in the fast count and in SymPy counts
+
+
+@lru_cache(maxsize=100_000)
+def _exported_nodes(tokens: tuple, features: tuple, pow_domain: str, time_limit: float):
+    return _nodes(tokens, features, pow_domain, time_limit)
+
+
+def exported_nodes(tokens: Sequence[str], features: Sequence[str], pow_domain: str = "abs",
+                   time_limit: float = 2.0) -> int | None:
+    """Exported node count of a complete prefix tree (generic constants).
+
+    ``None`` for an incomplete tree, a refused export, or when SymPy exceeds
+    ``time_limit`` seconds (as export itself would). 0.13.3: counted without
+    SymPy where :mod:`nsr_engine.fast_nodes` knows the exported size (the same
+    number), and cached by token tuple (bounded LRU).
+    """
+    return _exported_nodes(tuple(tokens), tuple(features), pow_domain, float(time_limit))
 
 
 @lru_cache(maxsize=64)
@@ -248,19 +310,14 @@ def child_node_cost(rank: int, groups: int, child: int, tokens: tuple, features:
     boundary (a rank coefficient distributed into a child sum) are counted.
     ``None`` if the export fails.
     """
-    from nsr_engine.engine import _time_budget
-
-    names = list(features) + [f"_c{k}" for k in range(rank * groups)] + ["_p"]
-    try:
-        with _time_budget(1.0):
-            full = _export(_wrapped(parent, arg, parent_arity, _skeleton(rank, groups, child, tokens)),
-                           names, pow_domain)
-            empty = _export(_wrapped(parent, arg, parent_arity, _skeleton(rank, groups)), names, pow_domain)
-            if full is None or empty is None:
-                return None
-            return _count(full) - _count(empty) + 1
-    except Exception:
+    names = tuple(features) + tuple(f"_c{k}" for k in range(rank * groups)) + ("_p",)
+    full = _nodes(tuple(_wrapped(parent, arg, parent_arity, _skeleton(rank, groups, child, tokens))),
+                  names, pow_domain, 1.0)
+    empty = _nodes(tuple(_wrapped(parent, arg, parent_arity, _skeleton(rank, groups))), names,
+                   pow_domain, 1.0)
+    if full is None or empty is None:
         return None
+    return full - empty + 1
 
 
 @lru_cache(maxsize=50_000)
@@ -273,12 +330,6 @@ def partial_nodes(tokens: tuple, features: tuple, pow_domain: str = "abs") -> in
     everything sampled so far, including SymPy's rewrites across the parts
     already built. ``None`` if the export fails or exceeds one second.
     """
-    from nsr_engine.engine import _time_budget
-
     holes = [t for t in tokens if t.startswith("_q")]
-    try:
-        with _time_budget(1.0):
-            expr = _export(tokens, list(features) + holes, pow_domain)
-            return None if expr is None else _count(expr) - len(holes)
-    except Exception:
-        return None
+    count = _nodes(tuple(tokens), tuple(features) + tuple(holes), pow_domain, 1.0)
+    return None if count is None else count - len(holes)
