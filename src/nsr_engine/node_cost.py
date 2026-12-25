@@ -28,6 +28,8 @@ import time
 from functools import lru_cache
 from typing import Sequence
 
+from nsr_engine.timers import section, timed
+
 # Generic constant values: not 0, 1 or a simple ratio, so SymPy folds nothing
 # by value. Distinct per slot.
 _GENERIC = (0.7316420931, 1.3845172273, 0.4627191881, 2.1713860517, 0.9119358143, 1.7742095523)
@@ -68,6 +70,7 @@ def _export(tokens: Sequence[str], features: Sequence[str], pow_domain: str):
     return sp.sympify(text)
 
 
+@timed("nodes_sympy")
 def _sympy_nodes(tokens, features, pow_domain, time_limit):
     """The 0.13.2 count: export in SymPy under a time budget; None on failure."""
     from nsr_engine.export_guard import budget, counted_timeout, log_attempt
@@ -94,7 +97,8 @@ def _nodes(tokens: tuple, features: tuple, pow_domain: str, time_limit: float):
 
     started = time.perf_counter()
     try:
-        fast = fast_nodes.fast_count(tokens, features, pow_domain)
+        with section("nodes_fast"):
+            fast = fast_nodes.fast_count(tokens, features, pow_domain)
     except ExportRefused:
         TIMES["fast"] += time.perf_counter() - started
         FAST_STATS["refused"] += 1

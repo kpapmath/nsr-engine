@@ -146,14 +146,23 @@ class Program:
         arrays: Mapping[str, np.ndarray],
         theta: Sequence[float] | np.ndarray | None = None,
         n_rows: int | None = None,
+        fixed: dict | None = None,
     ) -> np.ndarray | None:
-        """Value of the expression, or ``None`` if it is nowhere finite."""
+        """Value of the expression, or ``None`` if it is nowhere finite.
+
+        ``fixed`` (0.13.4): a dict, owned by the caller and tied to these
+        ``arrays``, that keeps the values of parameter-free subtrees between
+        calls; the result is bit-identical.
+        """
         if n_rows is None:
             n_rows = len(next(iter(arrays.values()))) if arrays else 0
         dtype = next(iter(arrays.values())).dtype if arrays else np.float64
         th = np.ones(self.n_params) if theta is None else np.asarray(theta, dtype=np.float64)
         with np.errstate(all="ignore"):
-            out = self._eval(self.root, arrays, th, n_rows, dtype)
+            if fixed is None:
+                out = self._eval(self.root, arrays, th, n_rows, dtype)
+            else:
+                out = self._eval_cached(self.root, arrays, th, n_rows, dtype, fixed)
         if out is None:
             return None
         out = np.asarray(out)
@@ -164,6 +173,52 @@ class Program:
         if not np.isfinite(out).any():
             return None
         return out
+
+    def _eval_cached(self, node: _Node, arrays, th, n, dtype, fixed) -> np.ndarray | None:
+        """``_eval`` with parameter-free subtrees looked up in ``fixed``."""
+        if not node.has_param:
+            if node.kind == "feat":
+                return arrays.get(node.op)
+            key = id(node)
+            if key not in fixed:
+                fixed[key] = self._eval(node, arrays, th, n, dtype)
+            return fixed[key]
+        k = node.kind
+        if k == "param":
+            return np.full(n, th[node.slot], dtype=np.float64)
+        if k in ("un", "punary"):
+            a = self._eval_cached(node.children[0], arrays, th, n, dtype, fixed)
+            return None if a is None else self._apply(node, (a,), th)
+        l = self._eval_cached(node.children[0], arrays, th, n, dtype, fixed)
+        r = self._eval_cached(node.children[1], arrays, th, n, dtype, fixed)
+        if l is None or r is None:
+            return None
+        return self._apply(node, (l, r), th)
+
+    def _apply(self, node: _Node, args, th):
+        """One operator of ``_eval`` on evaluated children (same arithmetic)."""
+        k = node.kind
+        if k == "un":
+            return _np_unary()[node.op](args[0])
+        if k == "punary":
+            a = args[0]
+            c = th[node.slot]
+            if node.op == "powC":
+                return pow_numpy(a, np.full_like(a, c, dtype=np.float64), self.pow_domain)
+            return _finite(np.exp(c * a))
+        l, r = args
+        op = node.op
+        if op == "+":
+            return l + r
+        if op == "-":
+            return l - r
+        if op == "*":
+            return _finite(l * r)
+        if op == "/":
+            return l / np.where(np.abs(r) < 1e-9, np.nan, r)
+        if op == POW_TOKEN:
+            return pow_numpy(l, r, self.pow_domain)
+        return None
 
     def _eval(self, node: _Node, arrays, th, n, dtype) -> np.ndarray | None:
         k = node.kind
@@ -207,6 +262,7 @@ class Program:
         arrays: Mapping[str, np.ndarray],
         theta: Sequence[float] | np.ndarray,
         n_rows: int,
+        fixed: dict | None = None,
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """``(value (n,), jacobian (n, n_params))`` in float64, or ``None``.
 
@@ -219,7 +275,7 @@ class Program:
         th = np.asarray(theta, dtype=np.float64)
         # `fit_theta` holds one errstate around the whole fit; entering one per
         # evaluation costs more than the evaluation on a few hundred rows.
-        res = self._ej(self.root, arrays, th)
+        res = self._ej(self.root, arrays, th, fixed)
         if res is None:
             return None
         v, D = res
@@ -231,8 +287,15 @@ class Program:
             J[:, k] = col
         return v, J
 
-    def _ej(self, node: _Node, arrays, th):
+    def _ej(self, node: _Node, arrays, th, fixed=None):
         k = node.kind
+        if fixed is not None and not node.has_param and k not in ("feat", "const"):
+            # 0.13.4: a parameter-free subtree's value, kept per caller.
+            key = ("ej", id(node))
+            if key not in fixed:
+                fixed[key] = self._ej(node, arrays, th)
+            res = fixed[key]
+            return None if res is None else (res[0], {})
         if k == "feat":
             a = arrays.get(node.op)
             return None if a is None else (np.asarray(a, dtype=np.float64), {})
@@ -241,7 +304,7 @@ class Program:
         if k == "param":
             return float(th[node.slot]), {node.slot: 1.0}
         if k == "un":
-            res = self._ej(node.children[0], arrays, th)
+            res = self._ej(node.children[0], arrays, th, fixed)
             if res is None:
                 return None
             a, Da = res
@@ -252,7 +315,7 @@ class Program:
             d = _UNARY_DERIV[node.op](a, v)
             return v, {s: d * c for s, c in Da.items()}
         if k == "punary":
-            res = self._ej(node.children[0], arrays, th)
+            res = self._ej(node.children[0], arrays, th, fixed)
             if res is None:
                 return None
             a, Da = res
@@ -274,10 +337,10 @@ class Program:
                     for s, col in Da.items():
                         out[s] = out.get(s, 0.0) + cv * col
             return v, out
-        rl = self._ej(node.children[0], arrays, th)
+        rl = self._ej(node.children[0], arrays, th, fixed)
         if rl is None:
             return None
-        rr = self._ej(node.children[1], arrays, th)
+        rr = self._ej(node.children[1], arrays, th, fixed)
         if rr is None:
             return None
         l, Dl = rl
@@ -358,7 +421,10 @@ class Program:
             # Numeric division rejects poles, without shifting valid denominators.
             umap["reciprocal"] = lambda a: 1 / a
         th = [1.0] * self.n_params if theta is None else [float(t) for t in theta]
-        fold_constants(self.root, th, exact, self.pow_domain)
+        from nsr_engine.timers import section
+
+        with section("guard"):
+            fold_constants(self.root, th, exact, self.pow_domain)
 
         def pw(a: Any, b: Any) -> Any:
             return sp.Abs(a) ** b if self.pow_domain == "abs" else a ** b

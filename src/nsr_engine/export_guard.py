@@ -57,7 +57,8 @@ class ExportRefused(ValueError):
 
 
 def refuse(reason: str) -> ExportRefused:
-    REFUSALS[reason] += 1
+    if not _QUIET["on"]:
+        REFUSALS[reason] += 1
     return ExportRefused(reason)
 
 
@@ -168,6 +169,25 @@ def _value(kind: str, op: str, args: list[float], exact: bool, domain: str) -> f
     return _pow(l, r, domain)
 
 
+_QUIET = {"on": False}
+
+
+def exportable_constants(root: Any, theta: Sequence[float], domain: str) -> str | None:
+    """None if the export of these constants passes the float64 pre-check, else the reason.
+
+    The check of :func:`fold_constants` (exact export), without counting a
+    refusal (0.13.4: used before and during fitting).
+    """
+    _QUIET["on"] = True
+    try:
+        fold_constants(root, theta, True, domain)
+    except ExportRefused as exc:
+        return str(exc)
+    finally:
+        _QUIET["on"] = False
+    return None
+
+
 def fold_constants(root: Any, theta: Sequence[float], exact: bool, domain: str) -> dict:
     """float64 value of every subtree without a feature, by ``id(node)``.
 
@@ -239,7 +259,7 @@ EMERGENCY_SECONDS = 60.0
 def budget(limit: float):
     from nsr_engine.engine import _time_budget
 
-    if MODE["budget"] == "operations":
+    if MODE["budget"] in ("operations", "work"):
         return _Emergency()
     return _time_budget(limit)
 

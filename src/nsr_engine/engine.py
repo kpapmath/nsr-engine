@@ -3602,6 +3602,18 @@ class NSREngine:
             n += 1
         return path
 
+    def refit_point(self, point, X, y, *, iterations: int = 100, config: Any = None):
+        """Continue fitting a front point and export it as its search did (0.13.4).
+
+        Uses the configuration stored with the point (``provenance["search"]``)
+        unless ``config`` is given; see :func:`nsr_engine.refit.refit_point`.
+        A failed export returns the original point, flagged in
+        ``provenance["refit"]``.
+        """
+        from nsr_engine.refit import refit_point
+
+        return refit_point(point, X, y, iterations=iterations, config=config)
+
     def _save_front(
         self,
         front: ParetoFront,
