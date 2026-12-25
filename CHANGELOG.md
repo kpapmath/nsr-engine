@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.13.4
+
+Throughput, export-first fitting, reproducible budgets, size targets, checks
+of returned formulas, and a refit API. All new options are off by default.
+With them off, 0.13.3 is reproduced token for token (the 0.13.2/0.13.3 golden
+and reproduction tests pass). The 0.11-0.13.2 paths, defaults and saved
+configurations are unchanged. See
+[docs/separable_discovery.md](docs/separable_discovery.md#throughput-export-first-fitting-size-targets-refit-0134).
+
+### Added
+
+- A per-stage timer table in `discovery_stats_["timers"]` and per batch
+  (`history[*]["timers"]`, `history[*]["cpu_seconds"]`); untimed wall time
+  under 5% (0.0% in the benchmark).
+- `NeuralDiscoveryConfig.throughput` (`ThroughputConfig`): search-time fits
+  on a row subset (`fit_rows`), successive halving over each group of fits,
+  a bit-exact cache of parameter-free subtrees per fit, and HiGHS presolve
+  off (`lp_presolve=False`).
+- `RunConfig.workers`: a deterministic process pool for a batch's fits
+  (`workers=1` and `2` give the same tokens).
+- `RunConfig.budget_mode="work"`: no wall clock inside a batch; the wall
+  limit is a safety stop between batches (`stop_reason="wall_safety"`).
+  The same seed gives the same front under CPU contention.
+- `NeuralDiscoveryConfig.exportable` (`ExportableConfig`): the export guard's
+  constant-subtree check before fitting, on every line-search trial and
+  after every round, and a cut after K invalid starts per start family.
+  Refusals are reported by stage, with time on refused candidates and
+  invalid starts per unique structure (`discovery_stats_["refused"]`).
+- `SeparationConfig.size_targets`: per-row node budgets as fractions of
+  `max_nodes`, a size-conditioned policy and per-level credit.
+  `discovery_stats_["front_by_size"]` is reported for every guided fit.
+- `NeuralDiscoveryConfig.front` (`FrontConfig`): `edge_check` (a
+  leave-edge-out score per front point; with `edge_tiebreak`,
+  `ParetoFront.best` uses it only to break ties within 2%) and
+  `round_digits` (rounding-robust final constants, flagged when rounding
+  costs more than `round_tolerance`).
+- `ParetoFront.best(max_nodes=None)`.
+- `refit_point` / `NSREngine.refit_point`: every front point stores its
+  search record (`provenance["search"]`); a refit uses it by default, and a
+  failed export returns the original point flagged instead of raising.
+- The CP cache hit rate in `history[*]["child_search"]`.
+- `nsr_engine.timers`, `nsr_engine.front_checks`, `nsr_engine.refit`, and
+  benchmark files `examples/separable_fix4_*.py` with a pre-registration.
+
+### Measured (pre-registered, 79 runs, 30 batches per run, work budgets)
+
+- Throughput: on the registered benchmark, the median CPU seconds per batch
+  fell from 17.5 (0.13.3) to 14.0 (Stages 1-2) and 10.3 (with size
+  targets), projecting 1,864 / 2,321 / 3,155 batches in 9 h. On the brief's
+  own configuration (`exp, powC, log`, 50 batches) it fell from 109.6 to
+  47.1 CPU seconds, about 300 to 690 batches in 9 h: **the 1,000-batch
+  target is not met there**. Constant fitting fell from 63% to 25% of the
+  time; sampling with its SymPy node counts, exports and child-search LPs
+  now dominate.
+- Test error: Stages 1-2 show no significant change against 0.13.3 at
+  caps 60 and 100 (Holm p = 1.0). **Size targets failed.** At equal batches
+  they are significantly worse at cap 100 (+11.3 pp, Holm p = 0.023) and
+  not better at cap 60. Recovery was 0/10 in every arm. On the
+  non-separable controls, `s12` and `s124` lose more sets than they win at
+  cap 100.
+- Stage 2: refusals fell 40% (target 90%: not met); time on refused
+  candidates is at most 0.7% of wall time (target < 5%: met); invalid
+  starts per unique structure went from 3.9 to 2.2. Most refusals come from
+  node counts during sampling, not from fitted formulas.
+- Peak resident memory under 1 GB in every run.
+
 ## 0.13.3
 
 Robustness and throughput for long separation runs. All new options are off
