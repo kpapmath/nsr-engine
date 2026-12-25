@@ -21,7 +21,9 @@ RECOVERY = 1e-4
 H_SEEDS = tuple(range(4401, 4411))
 D_SEEDS = (1201, 1202, 1203)
 FAST_ARMS = ("s1", "s12", "s124")
-CONTRASTS = (("s124", "s12", 60), ("s124", "s12", 100), ("s12", "full133", 60), ("s12", "full133", 100))
+# Holm-corrected together (docs/separable_fix4_preregistration.md).
+CONTRASTS = (("s124", "s12", 60), ("s124", "s12", 100), ("s1", "full133", 60), ("s1", "full133", 100),
+             ("s12", "full133", 60), ("s12", "full133", 100))
 MEMORY_MB = 4096
 
 
@@ -49,6 +51,11 @@ def best(run):
     return front
 
 
+def _rounded(run, cap, digits):
+    value = ((((run or {}).get("rounded") or {}).get(str(cap)) or {}).get(digits) or {}).get("max_abs_relative")
+    return float(value) if value is not None and math.isfinite(value) else math.inf
+
+
 def refusal(run, reason="serialization_range"):
     return int(((run or {}).get("export_refusals") or {}).get(reason, 0))
 
@@ -70,7 +77,9 @@ def analyze(runs):
     out["primary_throughput"] = dict(
         arms=throughput,
         success=all((throughput.get(a) or {}).get("median") is not None and throughput[a]["median"] >= 1000
-                    for a in FAST_ARMS))
+                    for a in FAST_ARMS),
+        stages12_success=all((throughput.get(a) or {}).get("median") is not None
+                             and throughput[a]["median"] >= 1000 for a in ("s1", "s12")))
     # Primary 2: test error at caps 60 and 100 (suite h).
     medians = {arm: {cap: float(np.median([error(runs.get(("h", s, arm)), cap) for s in H_SEEDS]))
                      for cap in (60, 100)} for arm in arms}
@@ -82,9 +91,18 @@ def analyze(runs):
     adjusted = holm([t["p"] if t["p"] is not None else 1.0 for t in tests])
     for t, p in zip(tests, adjusted):
         t["p_holm"] = p
-    stage4 = tests[0]
-    out["primary_error"] = dict(medians=medians, tests=tests,
-                                stage4_success=bool(stage4["p_holm"] < 0.05 and stage4["median_delta_pp"] < 0))
+    by = {(t["arm"], t["ref"], t["cap"]): t for t in tests}
+
+    def worse(t):        # a significant loss: Holm p < 0.05 and a positive median difference
+        return t["p_holm"] < 0.05 and (t["median_delta_pp"] or 0) > 0
+
+    def better(t):
+        return t["p_holm"] < 0.05 and (t["median_delta_pp"] or 0) < 0
+
+    out["primary_error"] = dict(
+        medians=medians, tests=tests,
+        stages12_no_loss=not any(worse(by[(a, "full133", c)]) for a in ("s1", "s12") for c in (60, 100)),
+        stage4_success=bool(better(by[("s124", "s12", 60)]) and not worse(by[("s124", "s12", 100)])))
     # Primary 3: recovery (suite h, cap-100 winner, clean test labels).
     out["primary_recovery"] = {arm: sum(recovered(runs.get(("h", s, arm))) for s in H_SEEDS) for arm in arms}
     # Secondary.
@@ -125,6 +143,25 @@ def analyze(runs):
     sec["peak_rss_mb"] = dict(max=max(peaks) if peaks else None, under_4gb=bool(peaks) and max(peaks) < MEMORY_MB)
     sec["controls_d"] = {arm: {cap: [error(runs.get(("d", s, arm)), cap) for s in D_SEEDS] for cap in (60, 100)}
                          for arm in ("full133", "s12", "s124")}
+    # No regression on the controls: at both caps, s12 and s124 lose (higher
+    # test error) on no more control sets than they win, against full133.
+    verdict = {}
+    for arm in ("s12", "s124"):
+        for cap in (60, 100):
+            pairs = [(error(runs.get(("d", s, arm)), cap), error(runs.get(("d", s, "full133")), cap))
+                     for s in D_SEEDS]
+            wins = sum(a < b for a, b in pairs)
+            losses = sum(a > b for a, b in pairs)
+            verdict[f"{arm}@{cap}"] = dict(wins=wins, losses=losses, ok=losses <= wins)
+    sec["controls_no_regression"] = dict(by=verdict, ok=all(v["ok"] for v in verdict.values()))
+    # Rounding (all arms): median test error of the selections with constants
+    # rounded to 3 and 4 significant digits.
+    sec["rounded_test_error"] = {
+        arm: {cap: {d: float(np.median([_rounded(runs.get(("h", s, arm)), cap, d) for s in H_SEEDS]))
+                    for d in ("3", "4")} for cap in (60, 100)} for arm in arms}
+    # Arm 4b: the leave-edge-out score of the best front point (ParetoFront.best).
+    sec["edge_best_point"] = {cap: [((runs.get(("h", s, "s124_edge")) or {}).get("edge") or {}).get(str(cap))
+                                    for s in H_SEEDS] for cap in (60, 100)}
     sec["failures"] = {f"{k[0]}-{k[1]}-{k[2]}": r.get("failure") for k, r in runs.items() if r.get("failure")}
     out["secondary"] = sec
     return out

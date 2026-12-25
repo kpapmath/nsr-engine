@@ -371,6 +371,44 @@ class ExportableConfig:
     max_invalid_starts: int = 3
 
 
+@dataclass(frozen=True)
+class FrontConfig:
+    """0.13.4 Stage 4b: checks of the returned formulas. Off by default.
+
+    Both run after the final polish, on the training rows only, and never
+    touch sampling, fitting or the training reward: the search's tokens are
+    the same with them on or off.
+
+    * ``edge_check``: a leave-edge-out score per front point. For every input
+      and each end of its range, the outermost whole levels holding at least
+      ``edge_fraction`` of the rows are held out, the point's constants are
+      refitted from their search values on the other rows
+      (``edge_iterations`` steps of the search's solver), and the held-out
+      rows are scored with the search objective. The point's score is the
+      largest of these held-out errors (``provenance["edge"]``).
+      ``edge_tiebreak``: :meth:`ParetoFront.best` prefers, among the points
+      whose error is within a relative ``edge_tolerance`` of the best error
+      under the cap, the one with the lowest edge score.
+    * ``round_digits``: rounding-robust final constants. Every printed
+      constant of a point is rounded to this many significant digits. Also
+      tried: the constants rounded, the ones the formula is affine in
+      re-solved exactly, ``round_iterations`` refit steps from there, and the
+      result rounded again. The better of the two replaces the point when
+      its error is within a relative ``round_tolerance`` of the unrounded
+      error; otherwise the point is kept unrounded and flagged
+      (``provenance["rounding"]``).
+    """
+
+    edge_check: bool = False
+    edge_fraction: float = 0.05
+    edge_iterations: int = 30
+    edge_tiebreak: bool = False
+    edge_tolerance: float = 0.02
+    round_digits: int | None = None
+    round_iterations: int = 20
+    round_tolerance: float = 0.02
+
+
 # Run fields that never change the search (left out of the fingerprint).
 _OPERATIONAL = ("checkpoint_path", "checkpoint_every", "checkpoint_minutes", "resume_from",
                 "max_memory_mb", "debug_export_log", "workers")
@@ -417,6 +455,7 @@ class NeuralDiscoveryConfig:
     run: RunConfig = field(default_factory=RunConfig)
     throughput: ThroughputConfig = field(default_factory=ThroughputConfig)
     exportable: ExportableConfig = field(default_factory=ExportableConfig)
+    front: FrontConfig = field(default_factory=FrontConfig)
 
     @property
     def guided(self) -> bool:
@@ -504,6 +543,13 @@ class NeuralDiscoveryConfig:
         if sep.size_targets and (not sep.node_budget or len(set(sep.size_targets)) != len(sep.size_targets)
                                  or any(not 0 < f <= 1 for f in sep.size_targets)):
             raise ValueError("separation.size_targets needs node_budget and distinct fractions in (0, 1]")
+        fr = self.front
+        if (not 0 < fr.edge_fraction < 0.5 or fr.edge_iterations < 0 or fr.edge_tolerance < 0
+                or (fr.round_digits is not None and not 1 <= fr.round_digits <= 15)
+                or fr.round_iterations < 0 or fr.round_tolerance < 0
+                or (fr.edge_tiebreak and not fr.edge_check)):
+            raise ValueError("invalid front settings: edge_fraction in (0, 0.5), nonnegative iterations "
+                             "and tolerances, round_digits in 1-15 or None, edge_tiebreak needs edge_check")
         if self.exportable.max_invalid_starts < 0:
             raise ValueError("exportable.max_invalid_starts must be nonnegative")
         if ((t.fit_rows is not None and t.fit_rows < 2) or not 0 <= t.halving < 1
@@ -536,6 +582,8 @@ class NeuralDiscoveryConfig:
             del data["throughput"]
         if self.exportable == ExportableConfig():
             del data["exportable"]
+        if self.front == FrontConfig():
+            del data["front"]
         # Fields added in 0.13.1 are omitted at their defaults, so earlier
         # configs keep their dict form and fingerprint.
         for section, names in (list(_ADDED_0131.items()) + list(_ADDED_0132.items())

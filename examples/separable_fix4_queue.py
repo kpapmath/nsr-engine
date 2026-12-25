@@ -19,7 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 H_SEEDS = tuple(range(4401, 4411))
 D_SEEDS = (1201, 1202, 1203)
-ARMS = ("full133", "s1", "s12", "s124", "s124_frozen", "s124_oracle")
+ARMS = ("full133", "s1", "s12", "s124", "s124_frozen", "s124_oracle", "s124_edge")
 CONTROL_ARMS = ("full133", "s12", "s124")
 
 

@@ -10,7 +10,12 @@ Arms (all ``run.budget_mode="work"``, the same number of batches):
 * ``s12``      + Stage 2 (``exportable.enabled``);
 * ``s124``     + Stage 4 (``separation.size_targets=(0.4, 0.6, 0.8, 1.0)``);
 * ``s124_frozen``  ``s124`` without policy training;
-* ``s124_oracle``  ``s124`` with the planted rank and grouping.
+* ``s124_oracle``  ``s124`` with the planted rank and grouping;
+* ``s124_edge``    ``s124`` with ``front.edge_check`` and ``edge_tiebreak``
+  (arm 4b: only the report and ``ParetoFront.best`` change).
+
+For every arm and cap, the selected point's test error is also reported with
+its printed constants rounded to 3 and 4 significant digits (no refit).
 
 Data: suite ``h`` is the 0.13.2 planted rank-3 generator on the 19 x 24 x 23
 grid with 64% coverage (as in the 0.13.3 survival runs), planted within 60
@@ -46,14 +51,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nsr_engine  # noqa: E402
 import separable_fix2_arms as arms  # noqa: E402
 from nsr_engine import run_state  # noqa: E402
-from nsr_engine.neural_config import ExportableConfig, RunConfig, ThroughputConfig  # noqa: E402
-from separable_arms import settings, split  # noqa: E402
+from nsr_engine.front_checks import round_constants  # noqa: E402
+from nsr_engine.neural_config import ExportableConfig, FrontConfig, RunConfig, ThroughputConfig  # noqa: E402
+from separable_arms import scores, settings, split  # noqa: E402
 from separable_fix2_generators import make_dataset, make_h  # noqa: E402
 
 LEVELS = [19, 24, 23]
 COVERAGE = 0.64
 SIZE_TARGETS = (0.4, 0.6, 0.8, 1.0)
-ARMS = ("full133", "s1", "s12", "s124", "s124_frozen", "s124_oracle")
+ARMS = ("full133", "s1", "s12", "s124", "s124_frozen", "s124_oracle", "s124_edge")
 _CONFIG_FOR = arms.config_for
 
 
@@ -72,7 +78,10 @@ def arm_config(arm, description):
     sep = replace(config.separation, size_targets=SIZE_TARGETS)
     if arm == "s124_oracle":
         sep = replace(sep, oracle=dict(rank=description["rank"], grouping=description["grouping"]))
-    return replace(config, separation=sep).validate()
+    config = replace(config, separation=sep)
+    if arm == "s124_edge":
+        config = replace(config, front=FrontConfig(edge_check=True, edge_tiebreak=True))
+    return config.validate()
 
 
 def dataset(suite, seed):
@@ -114,14 +123,37 @@ def main():
     class Engine(original):
         def fit(self, X, y):
             captured["engine"] = self
-            return super().fit(X, y)
+            front = super().fit(X, y)
+            captured["front"] = front
+            return front
 
     arms.NSREngine = Engine
     cpu0 = time.process_time()
     result = arms.run_arm(args.arm, data, args.seed, indices, options)
     cpu = time.process_time() - cpu0
     engine = captured.get("engine")
+    front = captured.get("front")
     stats = getattr(engine, "discovery_stats_", {}) or {}
+    # Rounded constants of each cap's selection, scored on the test rows.
+    columns = [f"x{j}" for j in range(data["X"].shape[1])]
+    X_test = __import__("pandas").DataFrame(data["X"][indices[2]], columns=columns)
+    rounded = {}
+    for cap, entry in result["caps"].items():
+        point = None if front is None else next((p for p in front.points if p.equation == entry.get("equation")),
+                                                None)
+        if point is not None:
+            rounded[cap] = {str(d): scores(round_constants(point.sympy_expr, d), X_test, data["y"][indices[2]])
+                            for d in (3, 4)}
+    edge = None
+    if front is not None and args.arm == "s124_edge":
+        edge = {}
+        for cap in (60, 100):
+            best = front.best(cap)
+            edge[str(cap)] = None if best is None else dict(
+                equation=best.equation, nodes=best.complexity, train_error=best.score,
+                edge_score=best.provenance["edge"]["score"],
+                unbroken=front.points and min((p for p in front.points if p.complexity <= cap),
+                                              key=lambda p: (p.score, p.complexity)).equation)
     history = stats.get("history", [])
     cpu_per_batch = [h.get("cpu_seconds") for h in history]
     cpu_batches = np.diff([0.0] + [c for c in cpu_per_batch if c is not None]).tolist()
@@ -132,6 +164,7 @@ def main():
         projected_batches_9h=(9 * 3600 / float(np.mean(cpu_batches))) if cpu_batches else None,
         stop_reason=stats.get("stop_reason"), timers=stats.get("timers", {}).get("table"),
         refused=stats.get("refused"), front_by_size=stats.get("front_by_size"),
+        rounded=rounded, edge=edge, front_checks=stats.get("front_checks"),
         export_refusals=stats.get("export_refusals"),
         invalid_starts=engine.const_fit_stats_.extra.get("invalid_starts") if engine is not None else None,
         peak_rss_mb=max(run_state.peak_rss_mb(),

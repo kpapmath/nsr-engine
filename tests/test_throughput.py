@@ -321,6 +321,81 @@ def test_saved_front_keeps_the_search_record(tmp_path):
     assert NeuralDiscoveryConfig.from_dict(record["config"]).fingerprint() == model.neural_config.fingerprint()
 
 
+# -- front checks (Stage 4b) -----------------------------------------------------------------
+
+def _with_front(**front):
+    from nsr_engine.neural_config import FrontConfig
+
+    model, X, y = _small(n_iters=3)
+    model.neural_config = replace(model.neural_config, front=FrontConfig(**front)).validate()
+    return model, X, y
+
+
+def test_front_checks_off_keep_the_config_and_its_fingerprint():
+    from nsr_engine.neural_config import FrontConfig
+
+    base = enable("progressive")
+    assert "front" not in base.to_dict()
+    with pytest.raises(ValueError):
+        replace(base, front=FrontConfig(edge_tiebreak=True)).validate()     # needs edge_check
+    assert replace(base, front=FrontConfig(round_digits=3)).fingerprint() != base.fingerprint()
+
+
+def test_edge_check_leaves_the_search_unchanged_and_only_reorders_ties():
+    model, X, y = _small(n_iters=3)
+    plain = model.fit(X, y)
+    reference = _front(model, plain)
+    model, X, y = _with_front(edge_check=True, edge_tiebreak=True, edge_tolerance=0.02)
+    front = model.fit(X, y)
+    assert _front(model, front) == reference                     # same tokens, same front
+    for point in front.points:
+        edge = point.provenance["edge"]
+        assert set(edge["by_edge"]) and edge["score"] == max(edge["by_edge"].values())
+    for cap in (None, 10, 25, 100):
+        top = plain.best(cap)
+        chosen = front.best(cap)
+        if top is None:
+            assert chosen is None
+            continue
+        assert chosen.score <= top.score + abs(top.score) * 0.02 + 1e-15
+        tied = [p for p in front.points if (cap is None or p.complexity <= cap)
+                and p.score <= top.score + abs(top.score) * 0.02 + 1e-15]
+        assert chosen.provenance["edge"]["score"] == min(p.provenance["edge"]["score"] for p in tied)
+    summary = model.discovery_stats_["front_checks"]
+    assert summary["edge"]["edges"] > 0
+
+
+def test_edge_masks_hold_out_whole_outer_levels():
+    from nsr_engine.front_checks import edge_masks
+
+    grid = np.repeat(np.arange(23.0), 10)
+    masks = edge_masks({"x0": grid}, 0.05)
+    assert [(m[0], m[1], int(m[2].sum())) for m in masks] == [("x0", "low", 20), ("x0", "high", 20)]
+    assert set(grid[masks[1][2]]) == {21.0, 22.0}                # the two highest levels
+
+
+def test_rounded_constants_reproduce_the_reported_error_within_tolerance():
+    import sympy as sp
+
+    from nsr_engine._expr import eval_sympy_on
+
+    model, X, y = _with_front(round_digits=3, round_tolerance=0.02)
+    front = model.fit(X, y)
+    summary = model.discovery_stats_["front_checks"]["rounding"]
+    assert summary["points"] == len(front.points)
+    for point in front.points:
+        info = point.provenance["rounding"]
+        values = np.asarray(eval_sympy_on(point.sympy_expr, X), dtype=np.float64)
+        error = float(np.max(np.abs(values / np.asarray(y) - 1)))
+        if info["flagged"]:
+            assert point.score == info["error_before"]           # kept unrounded
+            continue
+        assert error == pytest.approx(point.score, rel=1e-9, abs=1e-12)
+        assert point.score <= info["error_before"] * 1.02 + 1e-15
+        for f in point.sympy_expr.atoms(sp.Float):
+            assert float(f) == float(f"{float(f):.3g}")         # 3 significant digits
+
+
 # -- planted recovery (slow) -----------------------------------------------------------------
 
 RECOVERY_SEEDS_0134 = (1, 2, 3, 4, 5)

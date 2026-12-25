@@ -142,6 +142,33 @@ class ParetoFront:
         keep = _nondominated(self.points, key=lambda p: (p.complexity, p.score))
         return ParetoFront(keep, empty_reason=self.empty_reason)
 
+    def best(self, max_nodes: int | None = None) -> ParetoPoint | None:
+        """The point with the best score within ``max_nodes`` (0.13.4).
+
+        When the search ran with ``front.edge_tiebreak``, among the points
+        whose score is within the stored relative tolerance of that best
+        score, the one with the lowest leave-edge-out score
+        (``provenance["edge"]["score"]``) is returned instead; ties are the
+        only thing the edge score reorders. ``None`` if no point fits.
+        """
+        inside = [p for p in self.points if max_nodes is None or p.complexity <= max_nodes]
+        if not inside:
+            return None
+        top = min(inside, key=lambda p: (p.score, p.complexity))
+        edge = (top.provenance or {}).get("edge") or {}
+        tolerance = edge.get("tiebreak_tolerance")
+        if tolerance is None:
+            return top
+        limit = top.score + abs(top.score) * tolerance
+        tied = [p for p in inside if p.score <= limit
+                and ((p.provenance or {}).get("edge") or {}).get("score") is not None]
+
+        def edge_of(p):
+            value = p.provenance["edge"]["score"]
+            return value if value == value else float("inf")
+
+        return min(tied, key=lambda p: (edge_of(p), p.score, p.complexity)) if tied else top
+
     def elbow(self) -> ParetoPoint:
         """Return the point with the highest score drop per complexity increase.
 

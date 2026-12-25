@@ -1,6 +1,18 @@
 # Pre-registration: throughput, export-first fitting, size targets (0.13.4 Stage 7)
 
-Written 2026-12-25, before any registered run. The runner
+**Version 2**, written 2026-12-25 after the brief was extended (Stage 4b:
+`front.edge_check`, `front.round_digits`; arm 4b; rounding endpoints; explicit
+success criteria) and before any version-2 run.
+
+Version 1 (commit `2064511`, same date) was withdrawn when the brief
+changed. Its queue was stopped after six runs (suite h seed 4401, the six
+version-1 arms). Those outputs were moved unread to
+`docs/separable_fix4_runs_v1_withdrawn/`. They are not part of any
+analysis, and their seed is rerun here under version 2. With the Stage 4b
+options off the library gives the same tokens as at version 1 (the
+version-1 arms do not use them).
+
+Written before any registered run of this version. The runner
 `examples/separable_fix4_bench.py`, the queue `examples/separable_fix4_queue.py`
 and the analysis `examples/separable_fix4_analysis.py` were written at the
 same time and are not changed after the runs start. The 0.13.2 code they
@@ -32,6 +44,9 @@ compute nor a meaningful wall clock is available. Instead:
 3. The datasets are reduced to the planted 19 x 24 x 23 suite-h sets at 60 and
    100 nodes (10 new seeds) and three suite-d non-separable controls, not the
    full 78-set 0.13.2 suite.
+4. "No loss in error at equal work" is tested at equal batches (equal
+   sampled structures and fit iterations per batch), the only work measure
+   the arms share.
 
 ## Questions
 
@@ -65,6 +80,7 @@ compute nor a meaningful wall clock is available. Instead:
 | `s124` | + `separation.size_targets=(0.4, 0.6, 0.8, 1.0)` |
 | `s124_frozen` | `s124` with `train_policy=False` |
 | `s124_oracle` | `s124` with the planted rank and grouping (`separation.oracle`) |
+| `s124_edge` (4b) | `s124` with `front.edge_check` and `front.edge_tiebreak` (`edge_fraction=0.05`, `edge_tolerance=0.02`) |
 
 Settings: `separable_arms.settings()` (`max_nodes=100`, `max_len=80`, 35 free
 constants, the benchmark grammar `+ - * /`, `exp log sin cos sqrt square`)
@@ -79,15 +95,25 @@ with `batch_size=24`, `const_fit_rows=200`. Suite d is run with `full133`,
    cap-100 selections per arm over the 10 suite-h seeds. Four paired
    two-sided Wilcoxon signed-rank tests with the 0.13.2 rules
    (`separable_fix2_analysis.test`: failures rank above every finite
-   difference, both failed = tie), Holm-corrected together:
-   (a) `s124` vs `s12` at cap 60, (b) `s124` vs `s12` at cap 100,
-   (c) `s12` vs `full133` at cap 60, (d) `s12` vs `full133` at cap 100.
-   **Stage 4 succeeds** if (a) has Holm p < 0.05 and a negative median
-   difference. (c) and (d) are no-regression checks: Stages 1-2 are meant
-   not to change what the search prefers, and a significant difference in
-   either direction is reported as a change.
+   difference, both failed = tie), six tests Holm-corrected together:
+   `s124` vs `s12` at caps 60 and 100; `s1` vs `full133` and `s12` vs
+   `full133` at caps 60 and 100. A *loss* is Holm p < 0.05 with a positive
+   median difference, a *gain* Holm p < 0.05 with a negative one.
 3. **Recovery:** per arm, the number of suite-h sets whose cap-100 selection
    has clean-test max relative error <= 1e-4 (the 0.13.2 definition).
+
+## Success criteria (from the brief)
+
+* **Stages 1-2:** the median projected batches of `s1` and of `s12` are at
+  least 1,000, and neither `s1` nor `s12` has a loss against `full133` at
+  cap 60 or 100.
+* **Stage 4:** `s124` has a gain against `s12` at cap 60 and no loss at
+  cap 100.
+* **Controls:** at both caps, `s12` and `s124` each have no more losses
+  than wins (higher vs lower test error) against `full133` on the three
+  suite-d sets.
+
+Each criterion is reported as met or not met.
 
 ## Secondary (descriptive)
 
@@ -101,6 +127,11 @@ with `batch_size=24`, `const_fit_rows=200`. Suite d is run with `full133`,
 * Trained vs frozen (`s124` vs `s124_frozen`) and the true grouping
   (`s124_oracle` vs `s124`): the same Wilcoxon test at both caps, no
   correction, no claim.
+* Arm 4b: the leave-edge-out score of `ParetoFront.best(60)` and
+  `ParetoFront.best(100)`, and whether the tie-break changed the point.
+* Every arm: the test error of the cap-60 and cap-100 selections with
+  their printed constants rounded to 3 and 4 significant digits (plain
+  rounding, `front_checks.round_constants`, no refit).
 * Peak resident memory of every run (target < 4,096 MB), the timer table,
   the CP cache hit rate, and the suite-d control errors.
 
@@ -119,5 +150,5 @@ Before these settings were fixed, on suite-h seed 1101 only: a 6-batch
 cProfile and an 8-batch stage-timer profile of the 0.13.3 `full` arm; the
 50-batch before and after timer profiles of Stage 1 (still running when this
 was written); 2-batch smoke runs of `full133` and `s124` with this runner
-(16.1 and 9.4 CPU seconds per batch). They are not part of any registered
-analysis.
+(16.1 and 9.4 CPU seconds per batch), and a 1-batch smoke run of
+`s124_edge`. They are not part of any registered analysis.

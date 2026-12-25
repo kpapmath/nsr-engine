@@ -1948,6 +1948,23 @@ def _discover_guided(engine, X, y, config):
     points = _rebuild_expressions(points)
     timers.TIMERS.pop()
     timers.TIMERS.push("report")     # until the timer table is taken
+    # 0.13.4 Stage 4b: checks of the returned formulas, after the search.
+    front_checks = {}
+    fr = config.front
+    if fr.edge_check or fr.round_digits is not None:
+        from nsr_engine import front_checks as checks
+        from nsr_engine.freeconst import FitStats
+
+        # Counted apart from the search's work (ctx.stats is restored).
+        search_stats, ctx.stats = ctx.stats, FitStats()
+        try:
+            if fr.edge_check:
+                front_checks["edge"] = checks.check_edges(ctx, points, cache, fr)
+            if fr.round_digits is not None:
+                points, front_checks["rounding"] = checks.round_points(ctx, points, cache, fr)
+            front_checks["work"] = {k: ctx.stats.extra.get(k, 0) for k in _WORK_KEYS}
+        finally:
+            ctx.stats = search_stats
     # 0.13.4: every returned point carries the record of its search (one shared
     # dict), so it can be refitted and re-exported the same way (refit_point).
     from nsr_engine.refit import search_record
@@ -1961,6 +1978,8 @@ def _discover_guided(engine, X, y, config):
         ctx.recorder.close()
     valid = sum(1 for x in entries if x.point is not None)
     timers.TIMERS.pop()              # report
+    if front_checks:
+        engine.discovery_stats_["front_checks"] = front_checks
     engine.discovery_stats_.update(
         attempts=attempts, unique=len(cache), cache_hits=attempts - len(cache),
         unique_structures=len({x.fingerprint for x in entries}), valid_unique=valid,
