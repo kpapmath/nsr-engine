@@ -1746,3 +1746,301 @@ Paired Wilcoxon tests, Holm-corrected over six:
   sampling), so Stage 2's pre-fit checks remove little of them.
 * **The benchmark is short.** 30 batches cannot show the learning effects
   a 9-hour run would, and the trained and frozen policies tie.
+
+## Restart on collapse, throughput, front credit, edge-aware choice (0.13.5)
+
+A downstream study ran 0.13.4 on four real 3-input targets (2,645-14,303
+fitting rows, `exp, powC[, log]`, 8.5 h wall safety stops). Its selected
+formulas beat the published reference models on held-out error, but: one
+search collapsed (new-structure rate below 0.02 from about batch 240) and
+spent 2,260 of its 2,500 batches re-sampling cached structures; throughput
+was 15-30% of the requested budget; the polish after the wall stop was
+unbounded (24-55 min); small formulas were not competitive on two targets;
+the selected formulas extrapolated badly at one edge; and three-digit
+constants raised the held-out error. 0.13.5 adds an option for each of
+these. All are off by default; with them off, 0.13.4 is reproduced token for
+token (the 0.11-0.13.4 golden and reproduction tests pass unchanged), and
+every new field is left out of `to_dict` and the fingerprint at its default.
+
+### Stage 1: restart on collapse (`RunConfig.restart_on_collapse`)
+
+`restart_on_collapse=True` (with `collapse_window=50`, `collapse_rate=0.02`,
+`max_collapse_restarts=3`) watches the new-structure rate of every batch
+since the start or the last restart. When the mean of the last
+`collapse_window` of them is below `collapse_rate`, and the separation
+collapse guard (if on) has no head reset whose effect is still being
+measured, the search restarts:
+
+* a fresh policy and generator, seeded from `random_state` and the restart
+  count (`np.random.SeedSequence([random_state, 9311, k])`), and a fresh
+  optimizer, replay buffer, adaptive entropy weight and delayed-credit store;
+  the guard's streak and its child and rank credit baselines are reset;
+* the novelty bonus counts only samples since the restart; the
+  new-structure rate (which drives the trigger) still counts against
+  everything ever seen;
+* the archive, the front, the fitted-structure cache and the CP cache are
+  kept, and the search continues on the remaining batches, work and wall
+  budget. The front at the end is the archive of all restarts.
+
+`discovery_stats_["collapse_restarts"]` lists each restart: batch, wall and
+CPU seconds, work, attempts and unique structures at the trigger, the seed,
+the rate before and the mean rate over the next `collapse_window` batches.
+Only the run's own rates decide the trigger, so under `budget_mode="work"` it
+is the same on any machine (tested). Cached structures re-sampled after a
+restart count as attempts; they are not fitted, exported or node-counted
+again (the cache lookup comes first, as before).
+
+**Why there is no stop on a flat best score.** In the study, several runs
+improved after long plateaus: D (`exp, powC`) was flat for about 3.5 h and
+then went from 18.4% to 13.8%; D (`exp, powC, log`) was flat for about 6 h
+and then went from 23.1% to 16.0%; A (`exp, powC, log`) was flat for about
+3 h and then went from 4.77% to 3.39%. A patience rule short enough to save
+time would have cut off the best formulas. The signal acted on is collapse
+(no new structures), not stagnation. No patience option was added.
+
+### Stage 2: throughput (`ThroughputConfig`, all off by default)
+
+* `node_oracle`: the fast node count (`fast_nodes`) used to send a tree to
+  SymPy whenever a sum had as many negative as positive terms, because SymPy
+  then decides `could_extract_minus_sign` by its canonical order. The oracle
+  builds only that sum in SymPy (from its tuple form, which is the evaluated
+  expression) and asks it; results are cached. The counts are SymPy's: on the
+  fixture corpus (487 trees, 325 partial, from the brief's configuration) no
+  count differs and the fallback rate falls from 0.61 to 0.51; in an 8-batch
+  A/B (seed 1101) whole-tree SymPy counts fell from 741 to 616 and SymPy
+  partial-count time by 16%.
+* `SYMPY_CACHE_SIZE`: SymPy's own cache (1,000 entries by default) is read
+  at import, so it is an environment variable, not a config field. At
+  20,000 the corpus counts took 21 s instead of 31 s with identical results.
+  Recommended for long runs: `SYMPY_CACHE_SIZE=20000 python ...`.
+* `export_cache` (`export_cache_size=20000`): export results by structure and
+  exact constants, so unchanged constants are never exported again (tested:
+  no `(structure, constants)` pair is exported twice, and cached results equal
+  fresh ones). In development it hit once in 665 exports: the search does
+  not re-export unchanged constants, so the 40% export share of the collapsed
+  run came from promotions with changed constants, not from repeats.
+* `child_halving`: successive halving over the candidates of one child
+  search (`halving`/`halving_keep`). In an 8-batch A/B it did not reduce the
+  child LP count (7,491 against 7,364 in 8 batches; the second phase restarts
+  the SLP) and it changed which children win toward trees that cost 1.6 to 4
+  times the SymPy node-count and export time (46.2 against 24.3 CPU seconds
+  per batch in a 20-batch profile). Not recommended; it was taken out of the
+  benchmarked bundle before the registered runs (pre-registration version 2).
+* `child_warm_rows`: each child-search LP starts its constraint set from the
+  rows with the largest linearized errors at the previous step and grows by
+  constraint generation (the same all-row optimum). No gain: 34 against
+  32 ms per child fit, more LPs per fit. Not recommended.
+* Reported: `discovery_stats_["child_lp"]` (child fits, LP calls and seconds),
+  `discovery_stats_["export_cache"]`, and the fast-count fallbacks
+  (`node_cost.FAST_STATS`).
+
+**Where the time goes** (development profile, seed 1101, the brief's
+configuration, 20 batches, 0.13.4 `s12`): SymPy partial node counts in
+sampling 22%, exports 16%, the constant-fit LPs 13%, the polish 13%,
+least-squares proposals 7%, child-search LPs 6%. About 80% of export time is
+SymPy's own construction (assumption queries in `Abs.eval` dominate), which
+cannot be shortened without changing the exported text. The fast node count
+still falls back to SymPy on 44-55% of the trees it sees in this
+configuration, mostly `abs_inner_sign` (SymPy's `signsimp` inside `Abs`
+rewrites inner sums into unevaluated forms that the model does not follow),
+`re_product`/`re_form` (`Abs` of complex products) and `power_of_product`.
+
+**Invalid starts** (the brief's 5-8 per unique structure against 2.2 in the
+0.13.4 benchmark). In development with `exp, powC, log` (4 batches, every
+start counted, before the per-family cut), 31-34% of the all-ones and
+screen starts, 38% of the scaled starts, 29% of the shrunk starts and 24% of
+the safe starts were not finite; with the benchmark grammar the rates are
+about two thirds of that. Almost all are overflow in deep trees of the
+untrained policy (nested `exp`/`powC`), not refusals. About a fifth to two
+fifths come from structures that are not finite at any start; since the cut
+is per start family, such a structure spends up to three starts in every
+family. The "safe" starts are finite only for their own parameterized
+subtrees: additive constants at 0 can make a constants-only denominator
+zero. The causes are structural; no fix that changes the count without
+changing the starts was found, and the counter was left as it is.
+
+### Stage 3: bounded polish (`RunConfig.bounded_polish`)
+
+Under `budget_mode="work"` with `progressive.max_wall_seconds` and no
+`max_solver_evaluations`, `bounded_polish=True` stops sampling at
+`(1 - polish_reserve)` of the wall limit, and the polish's fits and
+promotion rounds stop at the wall limit (the polish is the only part that
+then reads the clock, so the sampled tokens are still a prefix of the same
+run without a limit). With `max_solver_evaluations` the existing work-share
+reserve applies. `discovery_stats_["polish"]` records `seconds` and `work`
+in both cases, and with the option also `bounded`, `wall_limit`, `ended_at`
+and `budget_stops`. Tested: a run with a 12 s limit and a 30% reserve ends
+within the limit plus one batch.
+
+### Stage 4: front credit (`SeparationConfig.front_credit_weight`)
+
+With weight `w > 0`, a new structure's training reward gains `w * g`, where
+`g = max(0, log((b + eps) / (e + eps)))` is its improvement of the archive's
+best error `b` at its own node count or below (the smallest archived
+point's error when none is that small), `e` its error and `eps` the
+`reward_epsilon`. The archive is taken before the batch; a structure that is
+already archived, or repeated within the batch, earns nothing. Sampling is
+unchanged (tested: the first batch's tokens are the same with and without
+it) and the option combines with `size_targets`. It encodes no threshold
+and no size other than `max_nodes`. Every guided fit now also reports
+`front_by_size["deciles"]` (front points and best error within each tenth
+of `max_nodes`) and `front_by_size["best_at"]` (best error within 0.5 and
+0.6 x `max_nodes`), and per batch `front_gain_mean` and `front_gain_hits`
+when the option is on.
+
+### Stage 5: edge-aware choice among near-equal formulas
+
+`ParetoFront.best(max_nodes, criterion=None, edge_tolerance=None)`:
+
+| criterion | returns, among the points within `max_nodes` |
+|---|---|
+| `None` (default) | 0.13.4: the lowest error, or with a stored `edge_tiebreak` the lowest edge score within its tolerance (`edge_tolerance` overrides that tolerance) |
+| `"error"` | the lowest error (ties: fewer nodes), ignoring edges |
+| `"edge"` | the lowest edge score among points that have one (ties: lower error, then fewer nodes); the lowest error if none has one |
+| `"error_then_edge"` | among the points with error at most `best * (1 + edge_tolerance)` (default: the stored tolerance, else 0.02), the lowest edge score (same ties) |
+
+A NaN edge score counts as infinite; the result depends only on the points.
+`FrontConfig.edge_levels=k` holds out the `k` outermost distinct levels of
+each input at each end instead of the `edge_fraction` rule (inputs with
+fewer than `2k + 1` levels are skipped). `front_checks["edge"]["table"]`
+lists, for every front point by size, its error, the best error at or below
+its size and its edge score, so a caller can apply a documented rule, for
+example: *the point with the lowest edge score among those within 5% of the
+best error under the cap*, which is `front.best(cap,
+criterion="error_then_edge", edge_tolerance=0.05)`. The edge score stays out
+of the training reward; no training penalty was added (`front.edge_weight`
+is not implemented, so it is not a benchmark arm).
+
+### Stage 6: rounding
+
+`FrontConfig.round_method="sequential"` adds a third rounding candidate to
+the two of 0.13.4: the constants are rounded one at a time, largest
+magnitude first, and after each every constant not yet rounded is refitted
+(`round_iterations` steps, the search's solver with the rounded constants
+held). As before, the best candidate replaces the point only if its error is
+within `round_tolerance` of the unrounded error, and the returned expression
+reproduces the reported error (tested). Whether the benchmark runs it is
+decided by the registered rule below.
+
+### Stage 7: tests (`tests/test_fix5.py`)
+
+A run forced to collapse (two operators, an entropy penalty, a high learning
+rate) restarts, keeps every structure found before the restart in the front
+(the final front is at least as good at every size as the run stopped at the
+restart), and uses the whole batch budget; a trigger that never fires leaves
+the tokens unchanged; two work-mode runs give the same tokens and restart
+seeds. On the fixture corpus the fast counts with the oracle match SymPy on
+every tree and fall back on fewer than 55% of them (0.51; 0.61 without). The
+export cache never exports a (structure, constants) pair twice and changes
+no result. A bounded polish ends within the wall limit plus one batch. Front
+gains are the documented log improvements, and front credit changes only
+the reward. `ParetoFront.best` criteria, ties and NaN handling are tested,
+as are edge levels and sequential rounding. The planted 3-product recovery
+at 19 x 24 x 23 and 100 nodes runs with `NSR_PLANTED_RECOVERY=1`, as before.
+
+### Stage 8: the registered benchmark
+
+Pre-registered in
+[separable_fix5_preregistration.md](separable_fix5_preregistration.md)
+(version 2; hashes in `separable_fix5_preregistration.sha256`), run with
+`examples/separable_fix5_queue.py`, analysed with
+`examples/separable_fix5_analysis.py`; results and logs in
+`docs/separable_fix5_runs/` (`analysis.json`). 98 runs completed; work
+budgets of 30 (suites h, d), 60 (suite c) and 40 (suite p) batches of 24.
+
+**One data set failed.** The suite-h generator refused seed 5509 ("generator
+produced invalid labels") before any fitting, in all seven arms. As
+registered, those runs count as failures (`inf`) in every arm, so they are
+ties in every paired test and enter every median as `inf`. No seed was
+replaced.
+
+| criterion | result | |
+|---|---|---|
+| Stage 1: collapse lost share of `r1` at most half that of `s12` (suite c), no loss on suite h | 0.20 vs 0.675; no difference on h (Holm p = 1.0) | **met** |
+| Stages 2-3: projected batches in 8.5 h >= 1,000 (`r123` on p; `r123`, `r1234` on h) | 1,221; 2,607; 2,470 | **met, as projected** |
+| Stage 4: `r1234` gain against `r123` at cap 60, no loss at cap 100 | 4 wins / 4 losses (p = 0.78); 2 / 6 (p = 0.33), Holm p = 1.0 | **not met** |
+| Controls (suite d): `r123`, `r1234` no more losses than wins against `s12` | `r123` identical; `r1234` 2/1 and 3/0 | met |
+
+**Restart on collapse (suite c).** Every `s12` run collapsed (first trigger
+at batches 16-45) and spent a median 67.5% of its batches with no new
+structure; with restarts, 20% (8-32%). Each run restarted 1-3 times, and
+the new-structure rate over the 10 batches after a restart was 0.29-0.96.
+Unique structures per run: median 166 against 510. *Exploratory (not
+registered):* the cap-60 and cap-100 test errors of `r1` were lower than
+those of `s12` on 9 and 8 of the 10 sets, with no loss (medians 54.8% to
+40.5% and 52.7% to 34.3%). On suite h the trigger never fired (0 restarts in
+54 runs), so `r1` is token-identical to `s12` there.
+
+**Throughput.** Median CPU seconds per batch and projected batches in 8.5 h:
+
+| suite | `s12` | `r123` (oracle, SymPy cache, bounded polish) | `r1234` |
+|---|---|---|---|
+| p (brief's operators, about 4,000 rows) | 28.1 s, 1,087 | 25.1 s, 1,221 (-11%) | |
+| h | 13.1 s, 2,335 | 11.7 s, 2,607 (-10%) | 12.4 s, 2,470 |
+
+Median share of time by timer row (%):
+
+| row | p `s12` | p `r123` | h `s12` | h `r123` |
+|---|---|---|---|---|
+| SymPy node counts | 17.5 | 14.3 | 20.5 | 15.3 |
+| exports | 13.5 | 14.6 | 19.4 | 20.3 |
+| constant-fit LPs | 16.0 | 15.6 | 15.9 | 15.3 |
+| polish | 12.1 | 12.0 | 10.7 | 11.0 |
+| least squares | 9.3 | 9.5 | 5.8 | 5.7 |
+| child-search LPs | 5.3 | 5.7 | 7.4 | 7.8 |
+| fast node counts | 0.3 | 0.9 | 0.4 | 1.2 |
+
+The node-count share fell but stayed far above the brief's 2%, and exports,
+LPs and the polish are unchanged. The criterion is met only as a projection
+on one dedicated core at the mean cost of short runs, which is
+optimistic (cost per batch grows with the run). Even the 0.13.4 baseline
+projects above 1,000 here, while the downstream 8.5-hour runs on 4 processes
+on 4 cores reached 15-30% of their budget; the benchmark shows a 10-11%
+saving, not that 1,000 real batches fit in 8.5 hours. The 14,000-row target
+was not tested. Invalid starts per unique structure were unchanged (4.16 on
+p, 2.25 on h). Peak memory was at most 1,088 MB.
+
+**Front credit failed.** `r1234` against `r123`: at cap 60, 4 wins and 4
+losses (median 24.3% against 25.3%); at cap 100, 2 wins and 6 losses (20.9%
+against 20.1%); Holm p = 1.0 for both. It did shift the front toward small
+sizes: the median best training error within 0.5 x `max_nodes` was 0.240
+against 0.344, and within 0.6 x, 0.220 against 0.241. That is a better small
+front, not better selections. Trained against frozen (`r1234` against
+`r1234_frozen`, uncorrected): 5 wins, 4 losses at each cap, p = 0.59 and
+0.51. Recovery was 0/10 in every arm.
+
+**Edge-aware choice.** With a 5% tolerance, `error_then_edge` chose a
+different point than the lowest training error in none of the 20
+selections: on this suite no near-equal point had a better edge score. Its
+held-out edge error against `r123`'s validation selection: 1 win and 9 ties
+at cap 60 (p = 0.32), 10 ties at cap 100.
+
+**Rounding.** 16 of 84 returned front points (19%) were flagged after
+3-digit rounding, under the registered 25%, so the sequential-rounding arm
+was not run. Plain rounding of the cap selections (no refit), median test
+error, against the unrounded 25.3% (cap 60) and 20.1% (cap 100): 20.2% and
+18.9% at 3 digits, 20.0% and 19.9% at 4 digits. The `round_digits=3` arm
+(rounding-robust refit) gave 25.3% and 20.2%. On this suite rounding did not
+hurt the selected formulas.
+
+**Bounded polish** was inactive in the benchmark (no wall limit; declared).
+The polish took a median 45-49 s per run in every arm. It is covered by the
+test that ends within the wall limit plus one batch.
+
+### Recommendations
+
+* Use `run.restart_on_collapse=True` for long runs. It is a no-op unless the
+  search collapses, and then it recovers most of the budget a collapse
+  would waste.
+* Set `SYMPY_CACHE_SIZE=20000` and `throughput.node_oracle=True`: identical
+  results, about 10% less time per batch.
+* For long runs with a wall limit, use `run.bounded_polish=True` under
+  `budget_mode="work"` so the run ends within the limit.
+* Do not use `front_credit_weight` to improve selected formulas. It may help
+  when the small front matters for itself, but that was not tested as an
+  endpoint.
+* `export_cache`, `child_halving` and `child_warm_rows` are not recommended.
+* Use `front.best(cap, criterion="error_then_edge", edge_tolerance=...)` and
+  `front_checks["edge"]["table"]` to inspect extrapolation. The benchmark
+  shows no gain from it on planted data.
+

@@ -1003,6 +1003,13 @@ class GuidedPolicy(PrefixPolicy):
             values, _ = unit_column(sep.raw[g][:, r])
             offset = count_params(trees[i][:search.start])
             fits, lengths = [], []
+            tp = getattr(sep_env, "throughput", None)
+            halving = (tp is not None and tp.child_halving and tp.halving > 0 and cfg.child_projection
+                       and len(search.rows) > 1 and cfg.child_search_iterations > 1)
+            first_iterations = (min(cfg.child_search_iterations,
+                                    max(1, math.ceil(tp.halving * cfg.child_search_iterations)))
+                                if halving else None)
+            states = []
             for k, c in enumerate(search.rows):
                 tokens = tuple(trees[c][search.start:])
                 extra = None
@@ -1011,9 +1018,32 @@ class GuidedPolicy(PrefixPolicy):
                         if tuple(item[1]) == tokens:
                             extra = item[2]
                             break
+                state = {} if halving else None
                 fits.append(_search_fit(tokens, support, values, sep_env, env, offset,
-                                        infos[c].theta_hints, extra))
+                                        infos[c].theta_hints, extra, iterations=first_iterations,
+                                        state=state))
+                states.append(state)
                 lengths.append(len(tokens))
+            if halving:
+                # 0.13.5: successive halving over this child's candidates (the
+                # rank rule of throughput.halving); the rest stop here.
+                order = sorted(range(len(fits)), key=lambda k: (fits[k][2] if math.isfinite(fits[k][2])
+                                                                 else math.inf, lengths[k], k))
+                keep = sorted(order[:max(1, math.ceil(tp.halving_keep * len(fits)))])
+                counter = sep_env.counter
+                counter["child_halving_groups"] = counter.get("child_halving_groups", 0) + 1
+                counter["child_halving_stopped"] = (counter.get("child_halving_stopped", 0)
+                                                    + len(fits) - len(keep))
+                rest = cfg.child_search_iterations - first_iterations
+                for k in keep:
+                    if rest > 0 and states[k] and states[k].get("wrapped") is not None:
+                        c = search.rows[k]
+                        tokens = tuple(trees[c][search.start:])
+                        more = _search_fit(tokens, support, values, sep_env, env, offset,
+                                           infos[c].theta_hints, None, iterations=rest,
+                                           resume=states[k]["wrapped"])
+                        if math.isfinite(more[2]) and more[2] <= fits[k][2]:
+                            fits[k] = more
             selection = None
             if (tuple(cfg.child_select) != ("loss",) or cfg.child_constant_guard > 0
                     or cfg.child_dedupe):
@@ -2017,7 +2047,8 @@ def _cache_update(sep_env, key, items, size):
 
 
 @timed("child_search")
-def _search_fit(tokens, support, values, sep_env, env, hint_offset, hints, extra=None):
+def _search_fit(tokens, support, values, sep_env, env, hint_offset, hints, extra=None, *,
+                iterations=None, resume=None, state=None):
     """Child-search fit: (inner prediction, inner theta, loss, details).
 
     The loss is ``max |a * f - t|`` over the level grid, with the child's outer
@@ -2025,6 +2056,10 @@ def _search_fit(tokens, support, values, sep_env, env, hint_offset, hints, extra
     ``span_offset``): the separated layout absorbs ``a`` in ``C_r``. Each start
     gets its least-squares ``a`` (variable projection), then the SLP refines
     ``a`` and the child's constants together.
+
+    0.13.5 (child halving): ``iterations`` overrides the SLP iterations,
+    ``resume`` continues from a wrapped (scale, constants) vector instead of
+    the starts, and ``state`` (a dict) receives that vector.
     """
     from nsr_engine.progressive import safe_starts, scaled_starts
     from nsr_engine.separable import absolute_minimax
@@ -2073,16 +2108,31 @@ def _search_fit(tokens, support, values, sep_env, env, hint_offset, hints, extra
             continue
         lin = (coef[0], coef[1]) if cfg.span_offset else (coef[0],)
         outer.append(np.r_[lin, start])
+    if resume is not None:
+        outer = [np.asarray(resume, dtype=np.float64)]
     if not outer:
         _count_work(sep_env, counter, n)
         return None, (), math.inf, {}
     # A cached child starts from its stored constants: a short polish suffices.
-    iterations = cfg.child_search_iterations
+    budget = cfg.child_search_iterations
     if extra is not None and len(extra) == m:
-        iterations = max(1, iterations // 4)
+        budget = max(1, budget // 4)
+    if iterations is not None:
+        budget = min(budget, iterations) if resume is None else iterations
+    tp = getattr(sep_env, "throughput", None)
+    warm = tp is not None and tp.child_warm_rows
+    started = time.perf_counter()
     pred2, theta2, loss = absolute_minimax(wrapped, support.arrays, n, values, outer,
-                                           iterations=iterations, loss=cfg.child_loss,
-                                           counter=counter)
+                                           iterations=budget, loss=cfg.child_loss,
+                                           counter=counter, warm_rows=warm)
+    c = sep_env.counter
+    if tp is not None:
+        c["child_lp_fits"] = c.get("child_lp_fits", 0) + 1
+        c["child_lp_calls"] = c.get("child_lp_calls", 0) + counter.get("lp_calls", 0)
+        c["child_lp_seconds"] = c.get("child_lp_seconds", 0.0) + time.perf_counter() - started
+        c["child_warm_lps"] = c.get("child_warm_lps", 0) + counter.get("warm_lps", 0)
+    if state is not None and pred2 is not None:
+        state["wrapped"] = np.asarray(theta2, dtype=np.float64)
     if pred2 is None:
         _count_work(sep_env, counter, n)
         return None, (), math.inf, {}

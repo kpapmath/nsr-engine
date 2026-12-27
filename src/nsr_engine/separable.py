@@ -1113,7 +1113,7 @@ def unit_column(col: np.ndarray) -> tuple[np.ndarray, float]:
 
 
 def absolute_minimax(program, arrays, n: int, target: np.ndarray, starts, *, iterations: int,
-                     loss: str = "absolute", counter: dict | None = None):
+                     loss: str = "absolute", counter: dict | None = None, warm_rows: bool = False):
     """Fit a signed target by minimax SLP. Returns (prediction, theta, max error).
 
     ``loss="absolute"`` minimizes ``max |f - t|``. ``loss="exp_relative"``
@@ -1121,6 +1121,11 @@ def absolute_minimax(program, arrays, n: int, target: np.ndarray, starts, *, ite
     positive-target relative error that equals ``|f - t| / s`` to first order.
     A signed target never goes through the positive-target solver. Returns
     ``(None, (), inf)`` if no start is finite.
+
+    0.13.5 ``warm_rows``: after the first LP, each LP's constraint set starts
+    from the rows with the largest linearized errors at the previous step
+    (``2 * (m + 1)`` of them) and grows by constraint generation until every
+    row holds, as in the main fits; the optimum is the all-row one.
     """
     from nsr_engine.freeconst import FitStats
     from nsr_engine.relative import _affine, _step
@@ -1178,6 +1183,8 @@ def absolute_minimax(program, arrays, n: int, target: np.ndarray, starts, *, ite
     direct = _affine(program.root) and loss == "absolute"
     radius = 1.0
     rows = np.arange(n)
+    every = rows
+    keep = 2 * (m + 1)
     for _ in range(iterations):
         lin = residual(theta, jac=True)
         if lin is None:
@@ -1188,7 +1195,18 @@ def absolute_minimax(program, arrays, n: int, target: np.ndarray, starts, *, ite
         try:
             step = _step(r, J, bounds, rows, stats)
         except (ValueError, RuntimeError, ArithmeticError):
-            break
+            if rows is every:
+                break
+            try:          # a warm constraint set that failed: all rows, as without it
+                step = _step(r, J, bounds, every, stats)
+            except (ValueError, RuntimeError, ArithmeticError):
+                break
+        if warm_rows and n > keep:
+            with np.errstate(all="ignore"):
+                lin_err = np.abs(r + J @ step)
+            if np.isfinite(lin_err).all():
+                rows = np.sort(np.argpartition(-lin_err, keep - 1)[:keep])
+                counter["warm_lps"] = counter.get("warm_lps", 0) + 1
         before = loss_value
         for factor in ((1.0,) if direct else (1.0, 0.5, 0.25, 0.125)):
             trial = theta + factor * step

@@ -142,7 +142,8 @@ class ParetoFront:
         keep = _nondominated(self.points, key=lambda p: (p.complexity, p.score))
         return ParetoFront(keep, empty_reason=self.empty_reason)
 
-    def best(self, max_nodes: int | None = None) -> ParetoPoint | None:
+    def best(self, max_nodes: int | None = None, *, criterion: str | None = None,
+             edge_tolerance: float | None = None) -> ParetoPoint | None:
         """The point with the best score within ``max_nodes`` (0.13.4).
 
         When the search ran with ``front.edge_tiebreak``, among the points
@@ -150,23 +151,51 @@ class ParetoFront:
         score, the one with the lowest leave-edge-out score
         (``provenance["edge"]["score"]``) is returned instead; ties are the
         only thing the edge score reorders. ``None`` if no point fits.
+
+        0.13.5: ``criterion`` chooses the rule explicitly (``None`` keeps the
+        rule above):
+
+        * ``"error"``: the lowest score (ties: fewer nodes), ignoring edges;
+        * ``"edge"``: the lowest edge score among points that have one (ties:
+          lower score, then fewer nodes); the lowest score if none has one;
+        * ``"error_then_edge"``: among the points whose score is at most
+          ``best * (1 + edge_tolerance)``, the lowest edge score (ties: lower
+          score, then fewer nodes). ``edge_tolerance`` defaults to the stored
+          tolerance, else 0.02. Points without an edge score are not
+          candidates; if none within the tolerance has one, the lowest score.
+
+        An edge score that is NaN counts as infinite. The result depends only
+        on the points, so it is deterministic.
         """
+        if criterion not in (None, "error", "edge", "error_then_edge"):
+            raise ValueError("criterion must be None, 'error', 'edge' or 'error_then_edge'")
+        if edge_tolerance is not None and not edge_tolerance >= 0:
+            raise ValueError("edge_tolerance must be nonnegative")
         inside = [p for p in self.points if max_nodes is None or p.complexity <= max_nodes]
         if not inside:
             return None
         top = min(inside, key=lambda p: (p.score, p.complexity))
+        if criterion == "error":
+            return top
+
+        def edge_of(p):
+            value = ((p.provenance or {}).get("edge") or {}).get("score")
+            return None if value is None else (value if value == value else float("inf"))
+
+        if criterion == "edge":
+            scored = [p for p in inside if edge_of(p) is not None]
+            return min(scored, key=lambda p: (edge_of(p), p.score, p.complexity)) if scored else top
         edge = (top.provenance or {}).get("edge") or {}
         tolerance = edge.get("tiebreak_tolerance")
+        if criterion == "error_then_edge":
+            tolerance = edge_tolerance if edge_tolerance is not None else (
+                tolerance if tolerance is not None else 0.02)
+        elif edge_tolerance is not None and tolerance is not None:
+            tolerance = edge_tolerance
         if tolerance is None:
             return top
         limit = top.score + abs(top.score) * tolerance
-        tied = [p for p in inside if p.score <= limit
-                and ((p.provenance or {}).get("edge") or {}).get("score") is not None]
-
-        def edge_of(p):
-            value = p.provenance["edge"]["score"]
-            return value if value == value else float("inf")
-
+        tied = [p for p in inside if p.score <= limit and edge_of(p) is not None]
         return min(tied, key=lambda p: (edge_of(p), p.score, p.complexity)) if tied else top
 
     def elbow(self) -> ParetoPoint:
