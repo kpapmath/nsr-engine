@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.13.5
+
+Restart on collapse, throughput work, bounded polish, front-aware credit,
+edge-aware choice and sequential rounding. All new options are off by
+default. With them off, 0.13.4 is reproduced token for token (the
+0.11-0.13.4 golden and reproduction tests pass unchanged), and every new
+field is left out of `to_dict` and the fingerprint at its default. See
+[docs/separable_discovery.md](docs/separable_discovery.md#restart-on-collapse-throughput-front-credit-edge-aware-choice-0135).
+
+### Added
+
+- `RunConfig.restart_on_collapse` (`collapse_window=50`, `collapse_rate=0.02`,
+  `max_collapse_restarts=3`): when the rolling new-structure rate stays below
+  the rate (after the separation collapse guard's last reset has been
+  measured), a fresh policy and generator, seeded from `random_state` and the
+  restart count, continue on the remaining budget; the archive, front and
+  caches are kept. Reported in `discovery_stats_["collapse_restarts"]`. No
+  stop on a flat best score was added (the downstream runs improved after
+  plateaus of 3-6 hours).
+- `ThroughputConfig.node_oracle`: sign ties in the fast node count are
+  decided by SymPy on that sum alone; the counts are SymPy's (no mismatch on
+  the fixture corpus), with fewer whole-tree SymPy fallbacks.
+- `ThroughputConfig.export_cache`, `child_halving`, `child_warm_rows`
+  (measured; not recommended, see the docs), and child-search LP counts
+  and seconds in `discovery_stats_["child_lp"]`.
+- `RunConfig.bounded_polish`: under `budget_mode="work"` with only a wall
+  limit, sampling stops at `1 - polish_reserve` of it and the polish is
+  bounded by it; a run ends within the limit plus one batch.
+- `SeparationConfig.front_credit_weight`: a training-reward bonus for the
+  log improvement of the archive's best error at a structure's own size or
+  below. `front_by_size` now also reports size deciles and the best error
+  within 0.5 and 0.6 x `max_nodes`.
+- `ParetoFront.best(..., criterion="error" | "edge" | "error_then_edge",
+  edge_tolerance=...)`; `FrontConfig.edge_levels`; a per-point edge table
+  in `front_checks["edge"]["table"]`.
+- `FrontConfig.round_method="sequential"`: round one constant at a time and
+  refit the rest.
+- `tests/test_fix5.py`, the node-count fixture corpus
+  `tests/data/fix5_node_corpus.json`, and benchmark files
+  `examples/separable_fix5_*.py` with a pre-registration.
+
+### Measured
+
+Pre-registered (98 runs, work budgets; one suite-h data set, seed 5509, was
+refused by the generator before fitting and counts as a failure in every
+arm):
+
+- **Restart on collapse: met.** On a collapse-prone suite the median share of
+  batches with no new structure fell from 67.5% to 20%. *Exploratory:* lower
+  test error on 9 and 8 of 10 sets at caps 60 and 100, no losses. It never
+  fired on the main suite, so results there are token-identical.
+- **Throughput: met only as a projection.** CPU seconds per batch fell by
+  10-11% (28.1 to 25.1 on the brief's operators; 13.1 to 11.7). Projected to
+  8.5 h on one core: 1,221 and 2,607 batches. The baseline also projects
+  above 1,000, so this does not show that 1,000 real batches fit in the
+  downstream 8.5-hour runs. SymPy node counts stay at 14-15% of the time
+  (target 2%); exports, LPs and the polish are unchanged.
+- **Front credit: not met.** No gain at cap 60 (4/4) and 2 wins against 6
+  losses at cap 100 (Holm p = 1.0), though the best error within half of
+  `max_nodes` improved (0.240 against 0.344).
+- **Edge-aware choice:** within 5% it never picked a different point.
+- **Rounding:** 19% of front points flagged at 3 digits, so sequential
+  rounding was not triggered. Plain 3- and 4-digit rounding did not raise
+  the selected formulas' test error.
+- Controls: no losses. Recovery 0/10 in every arm. Peak memory at most
+  1.1 GB.
+
 ## 0.13.4
 
 Throughput, export-first fitting, reproducible budgets, size targets, checks

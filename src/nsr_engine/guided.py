@@ -144,6 +144,7 @@ class Context:
         # 0.13.4: worker pools are processes, not state (rebuilt on resume).
         state = dict(self.__dict__)
         state.pop("pool", None)
+        state.pop("export_cache", None)   # 0.13.5: rebuilt after a resume
         return state
 
     def separation_work(self) -> float:
@@ -168,16 +169,39 @@ class Context:
         return self.config.run.budget_mode == "work"
 
     @property
+    def bounded_polish(self) -> bool:
+        """0.13.5 Stage 3: a wall-bounded polish under ``budget_mode="work"``."""
+        p = self.config.progressive
+        return (self.work_mode and self.config.run.bounded_polish and self.deadline is not None
+                and p.max_solver_evaluations is None)
+
+    @property
     def fit_deadline(self):
-        """The wall deadline of constant fits (none under ``budget_mode="work"``)."""
-        return None if self.work_mode else self.deadline
+        """The wall deadline of constant fits (none under ``budget_mode="work"``).
+
+        0.13.5: with ``bounded_polish``, the polish's fits stop at the wall limit.
+        """
+        if self.work_mode:
+            return self.deadline if self.bounded_polish and not self.searching else None
+        return self.deadline
 
     def wall_exceeded(self) -> bool:
-        """The outer wall-clock safety stop of ``budget_mode="work"`` (checked per batch)."""
-        return self.deadline is not None and time.perf_counter() > self.deadline
+        """The outer wall-clock safety stop of ``budget_mode="work"`` (checked per batch).
+
+        0.13.5: with ``bounded_polish``, sampling stops at ``1 - polish_reserve``
+        of the wall limit, leaving the rest to the polish.
+        """
+        if self.deadline is None:
+            return False
+        limit = self.deadline
+        if self.bounded_polish and self.searching:
+            limit = self.started + (1.0 - self.reserve) * self.config.progressive.max_wall_seconds
+        return time.perf_counter() > limit
 
     def out_of_budget(self) -> bool:
         p = self.config.progressive
+        if self.bounded_polish and not self.searching and time.perf_counter() > self.deadline:
+            return True
         share = 1.0 - self.reserve if self.searching else 1.0
         if self.deadline is not None and not self.work_mode:
             limit = self.deadline if share == 1.0 else self.started + share * p.max_wall_seconds
@@ -263,10 +287,55 @@ class Context:
                 raise ValueError("serialization_parity")
             return restored, size, float(np.max(np.abs(errors))), int(np.argmax(np.abs(errors)))
 
+    def _cached_export(self, entry: Entry, theta: tuple):
+        """0.13.5 (``throughput.export_cache``): export results by structure and constants.
+
+        Export is a pure function of the tokens and the constants (under
+        ``budget_mode="work"`` it has no wall-clock budget), so a structure
+        whose constants did not change is never exported again: the printed
+        text, recipe, node count and error, or the refusal, are reused.
+        Bounded (``throughput.export_cache_size`` entries, oldest out first).
+        """
+        cache = getattr(self, "export_cache", None)
+        if cache is None:
+            from collections import OrderedDict
+
+            cache = self.export_cache = OrderedDict()
+            self.export_cache_stats = Counter()
+        key = (entry.key, np.asarray(theta, dtype=np.float64).tobytes())
+        hit = cache.get(key)
+        if hit is not None:
+            self.export_cache_stats["hits"] += 1
+            cache.move_to_end(key)
+            self.exported_nodes = hit[-1]
+            if hit[0] == "refused":
+                raise hit[1](hit[2])
+            self.last_recipe = hit[2]
+            return hit[1], hit[3], hit[4], hit[5]
+        self.export_cache_stats["misses"] += 1
+        self.exported_nodes = None
+        try:
+            expr, size, error, worst = self.export(entry.program, theta)
+        except _ERRORS as exc:
+            cache[key] = ("refused", type(exc), str(exc), self.exported_nodes)
+            self._trim_export_cache()
+            raise
+        cache[key] = ("ok", str(expr), self.last_recipe, size, error, worst, self.exported_nodes)
+        self._trim_export_cache()
+        return str(expr), size, error, worst
+
+    def _trim_export_cache(self):
+        limit = self.config.throughput.export_cache_size
+        while len(self.export_cache) > limit:
+            self.export_cache.popitem(last=False)
+
     def point(self, entry: Entry, stage: str) -> ParetoPoint:
         engine = self.engine
         theta = () if entry.state is None else tuple(map(float, entry.state.theta))
-        expr, size, error, worst = self.export(entry.program, theta)
+        if self.config.throughput.enabled and self.config.throughput.export_cache:
+            expr, size, error, worst = self._cached_export(entry, theta)
+        else:
+            expr, size, error, worst = self.export(entry.program, theta)
         # 0.13.3: the search keeps a recipe, not the SymPy expression (with
         # its assumption caches, several GB over thousands of batches); the
         # final front rebuilds it identically (_ExprRecipe.build).
@@ -1381,6 +1450,10 @@ def discover_guided(engine, X, y, config):
     t = config.throughput
     if t.enabled and not t.lp_presolve:
         relative.LP_OPTIONS["presolve"] = False
+    from nsr_engine import fast_nodes
+
+    previous_oracle = fast_nodes.ORACLE
+    fast_nodes.ORACLE = bool(t.enabled and t.node_oracle)
     from nsr_engine import timers as _timers
 
     depth = len(_timers.TIMERS.stack)
@@ -1394,6 +1467,7 @@ def discover_guided(engine, X, y, config):
         export_guard.set_debug_log(None)
         relative.LP_OPTIONS.clear()
         relative.LP_OPTIONS.update(previous_lp)
+        fast_nodes.ORACLE = previous_oracle
 
 
 # Engine attributes a checkpoint keeps with the loop state and the context.
@@ -1401,10 +1475,11 @@ _ENGINE_STATE = ("policy_", "const_fit_stats_", "_theta_cache", "_programs", "_f
                  "discovery_stats_", "last_trace_")
 
 
-def _new_restart(engine, config, lib, features, fit_matrix, ctx, restart, health, credit):
+def _new_restart(engine, config, lib, features, fit_matrix, ctx, restart, health, credit, seed=None):
     """Policy, generator, optimizer and exploration state of one restart."""
     e, sep = config.exploration, config.separation
-    seed = engine.random_state + 7919 * restart
+    if seed is None:
+        seed = engine.random_state + 7919 * restart
     policy = build_policy(engine, config, lib, features, fit_matrix, ctx.y, seed)
     engine.policy_ = policy
     if sep.enabled and sep.log_evidence and ctx.separation is not None:
@@ -1424,6 +1499,65 @@ def _new_restart(engine, config, lib, features, fit_matrix, ctx, restart, health
                       if e.enabled and e.adaptive_entropy else engine.entropy_weight)
     rolling = deque(maxlen=e.window)
     return policy, generator, optimizer, buffer, entropy_weight, rolling
+
+
+def _collapse_seed(random_state: int, count: int) -> int:
+    """0.13.5: the seed of the ``count``-th restart on collapse (deterministic)."""
+    return int(np.random.SeedSequence([int(random_state), 9311, int(count)]).generate_state(1)[0])
+
+
+class _CollapseWatch:
+    """0.13.5 Stage 1: restart on collapse (``RunConfig.restart_on_collapse``).
+
+    Keeps the new-structure rate of every batch since the start or the last
+    restart. ``due`` is true when the last ``collapse_window`` of them average
+    below ``collapse_rate``, fewer than ``max_collapse_restarts`` restarts
+    were made, and the separation collapse guard (if on) has no head reset
+    whose effect is still being measured. Only rates of the run decide it:
+    under ``budget_mode="work"`` the trigger is the same on any machine.
+    """
+
+    def __init__(self, run):
+        self.run = run
+        self.rates: list = []        # since the start or the last restart
+        self.events: list = []
+        self.all_rates: list = []    # every batch, for the rate after a restart
+
+    def offer(self, rate: float) -> None:
+        self.rates.append(float(rate))
+        self.all_rates.append(float(rate))
+        w = self.run.collapse_window
+        for ev in self.events:
+            if ev["rate_after"] is None and len(self.all_rates) - ev["batch"] >= w:
+                ev["rate_after"] = float(np.mean(self.all_rates[ev["batch"]:ev["batch"] + w]))
+
+    def due(self, health, guard_on: bool) -> bool:
+        r = self.run
+        if len(self.events) >= r.max_collapse_restarts or len(self.rates) < r.collapse_window:
+            return False
+        if float(np.mean(self.rates[-r.collapse_window:])) >= r.collapse_rate:
+            return False
+        if guard_on and not health.gave_up and health.events and health.events[-1]["rate_after"] is None:
+            return False         # the guard's last reset is still being measured
+        return True
+
+    def record(self, batch, seconds, cpu, work, seed, attempts, unique):
+        w = self.run.collapse_window
+        self.events.append(dict(batch=batch, seconds=round(seconds, 3), cpu_seconds=round(cpu, 3),
+                                work=int(work), attempts=attempts, unique=unique, seed=seed,
+                                rate_before=float(np.mean(self.rates[-w:])), rate_after=None))
+        self.rates = []
+
+    def summary(self) -> list:
+        out = []
+        for ev in self.events:
+            ev = dict(ev)
+            if ev["rate_after"] is None:
+                after = self.all_rates[ev["batch"]:]
+                ev["rate_after"] = float(np.mean(after)) if after else None
+                ev["rate_after_batches"] = len(after)
+            out.append(ev)
+        return out
 
 
 # 0.13.4 timers: the section that follows each 0.13.3 stage of a batch.
@@ -1497,6 +1631,8 @@ def _discover_guided(engine, X, y, config):
         ctx.separation = SeparationEnv(sep, analysis if analysis.y_tensor is not None else None,
                                        features, seed=engine.random_state, log_sign=ctx.sign)
         ctx.separation.counter["als_cells"] = analysis.report.get("work", {}).get("als_cells", 0)
+    if ctx.separation is not None:
+        ctx.separation.throughput = config.throughput if config.throughput.enabled else None
     cache: dict[tuple, Entry] = {}
     seen_fp: Counter = Counter()
     history, attempts = [], 0
@@ -1549,6 +1685,12 @@ def _discover_guided(engine, X, y, config):
         np.random.set_state(resumed["numpy_rng"])
         random.setstate(resumed["python_rng"])
         engine.discovery_stats_["resumed"] = dict(batches=len(history), elapsed=resumed["elapsed"])
+    # 0.13.5: restart on collapse, and the novelty counts of the current policy.
+    watch = _CollapseWatch(run) if run.restart_on_collapse else None
+    novelty_base = None
+    if resumed is not None:
+        watch = resumed["locals"].get("watch", watch)
+        novelty_base = resumed["locals"].get("novelty_base")
     checkpoints = dict(count=0, seconds=0.0, last=time.perf_counter())
     restart = policy = generator = optimizer = buffer = entropy_weight = rolling = None
 
@@ -1565,6 +1707,7 @@ def _discover_guided(engine, X, y, config):
                             iteration=iteration, restart=restart, health=health, credit=credit,
                             policy=policy, generator=generator, optimizer=optimizer, buffer=buffer,
                             entropy_weight=entropy_weight, rolling=rolling,
+                            watch=watch, novelty_base=novelty_base,
                             refusals_total=dict(export_guard.since(refusals))))
             if ctx.separation is not None and sep.separate:
                 state["analysis"] = analysis
@@ -1677,6 +1820,9 @@ def _discover_guided(engine, X, y, config):
             fresh = []
             fps = []
             memory_hit = False
+            # 0.13.5 front credit: the archive's (nodes, error) before this batch.
+            snapshot = ([(x.point.complexity, x.point.score) for x in cache.values() if x.point is not None]
+                        if sep.enabled and sep.front_credit_weight > 0 else None)
             pending = []      # throughput: (entry, info) fitted as one group
 
             def book(entry, info):
@@ -1768,7 +1914,8 @@ def _discover_guided(engine, X, y, config):
                 if sep.enabled and sep.training_reward != "objective":
                     error = _training_error(ctx, entry, sep.training_reward)
                 base = -math.log(engine.reward_epsilon + error) - lam * entry.point.complexity
-                bonus = min(e.novelty_cap, 1 / math.sqrt(seen_fp[fp])) if e.enabled else 0.0
+                seen = seen_fp[fp] if novelty_base is None else seen_fp[fp] - novelty_base.get(fp, 0)
+                bonus = min(e.novelty_cap, 1 / math.sqrt(max(1, seen))) if e.enabled else 0.0
                 base_rewards.append(base)
                 novelty.append(bonus)
                 aux = 0.0
@@ -1779,6 +1926,21 @@ def _discover_guided(engine, X, y, config):
                         aux = sep.aux_reward_weight * -math.log(engine.reward_epsilon + float(np.mean(losses)))
                         aux_rewards.append(aux)
                 rewards.append(base + (e.novelty_weight * bonus if e.enabled else 0.0) + aux)
+            if snapshot is not None:
+                # Training reward only: new structures that improve the front at
+                # their size or below earn their log gain (Stage 4).
+                new_ids, firsts_entries = {id(x) for x in fresh}, []
+                for key in trace.tokens:
+                    entry = cache[key]
+                    firsts_entries.append(entry if id(entry) in new_ids else None)
+                    new_ids.discard(id(entry))      # a repeat within the batch earns nothing
+                gains = _front_gains(snapshot, firsts_entries, engine.max_nodes, engine.reward_epsilon)
+                for i, g in enumerate(gains):
+                    if math.isfinite(rewards[i]):
+                        rewards[i] += sep.front_credit_weight * g
+                metrics_front = dict(front_gain_mean=float(np.mean(gains)), front_gain_hits=int(sum(g > 0 for g in gains)))
+            else:
+                metrics_front = None
             replay_trace = None
             if e.enabled and buffer.size and e.replay_batch:
                 replay_trace = buffer.sample(e.replay_batch, rng)
@@ -1853,6 +2015,8 @@ def _discover_guided(engine, X, y, config):
                 cpu_seconds=round(time.process_time() - run_cpu, 3),
                 invalid=dict(engine.discovery_stats_["invalid"]),
             )
+            if metrics_front is not None:
+                metrics.update(metrics_front)
             batch_refused = export_guard.since(batch_refusals)
             if batch_refused:
                 metrics["export_refusals"] = batch_refused
@@ -1908,6 +2072,26 @@ def _discover_guided(engine, X, y, config):
                 elif mean > e.high_novelty:
                     entropy_weight = max(e.entropy_min, entropy_weight / e.entropy_factor)
                 metrics["rolling_new_structure_rate"] = mean
+            if watch is not None:
+                watch.offer(metrics["new_structure_rate"])
+                guard_on = sep.enabled and sep.collapse_new_rate > 0 and optimizer is not None
+                if watch.due(health, guard_on) and not ctx.out_of_budget():
+                    # 0.13.5 Stage 1: a fresh policy and generator on the remaining
+                    # budget; the archive, front and every fit and CP cache stay.
+                    seed = _collapse_seed(engine.random_state, len(watch.events) + 1)
+                    watch.record(iteration + 1, time.perf_counter() - ctx.started,
+                                 time.process_time() - run_cpu, ctx.work(), seed, attempts, len(cache))
+                    with section("setup"):
+                        (policy, generator, optimizer, buffer, entropy_weight,
+                         rolling) = _new_restart(engine, config, lib, features, fit_matrix, ctx, restart,
+                                                 health, credit, seed=seed)
+                    # Credit baselines and the guard's streak start again.
+                    health.baselines.clear()
+                    health.rank_baselines.clear()
+                    health.streak, health.gave_up, health.last = 0, False, None
+                    novelty_base = Counter(seen_fp)
+                    metrics["collapse_restart"] = len(watch.events)
+                metrics["collapse_restarts"] = len(watch.events)
             metrics["memory_mb"] = round(memory.sample(), 1)
             timers.unwind(depth)
             metrics["timers"] = timers.table(timers.since(timer_before))
@@ -1937,6 +2121,10 @@ def _discover_guided(engine, X, y, config):
                             config, rng)
             promote(ctx, chosen, p.stage_iterations[k], k + 1)
     polish = dict(seconds=time.perf_counter() - polish_started, work=ctx.work() - polish_work)
+    if ctx.bounded_polish:
+        polish.update(bounded=True, wall_limit=p.max_wall_seconds,
+                      ended_at=round(time.perf_counter() - ctx.started, 3),
+                      budget_stops=int(ctx.rejections["promotion"].get("budget", 0)))
     if ctx.reserve:
         polish.update(reserve=ctx.reserve,
                       reserved_seconds=None if p.max_wall_seconds is None else ctx.reserve * p.max_wall_seconds,
@@ -1990,6 +2178,13 @@ def _discover_guided(engine, X, y, config):
             head_restart_events=health.events, head_restarts_suppressed=dict(health.suppressed),
             head_restarts_gave_up=health.gave_up)),
         **({} if credit is None else dict(delayed_credit=dict(credit.stats))),
+        **({} if watch is None else dict(collapse_restarts=watch.summary())),
+        **({} if not hasattr(ctx, "export_cache_stats") else dict(export_cache=dict(
+            ctx.export_cache_stats, size=len(ctx.export_cache)))),
+        **({} if ctx.separation is None or not ctx.separation.counter.get("child_lp_fits") else dict(
+            child_lp={k: ctx.separation.counter.get(k, 0) for k in (
+                "child_lp_fits", "child_lp_calls", "child_lp_seconds", "child_halving_groups",
+                "child_halving_stopped", "child_warm_lps")})),
         **({} if ctx.separation is None else dict(separation_counters={
             k: (dict(v) if isinstance(v, dict) else v) for k, v in ctx.separation.counter.items()})),
         **({} if ctx.separation is None or not sep.child_search else dict(
@@ -2074,7 +2269,51 @@ def _front_by_size(engine, config, points, entries) -> dict:
             row.update(sampled=len(mine), valid=len(valid),
                        mean_nodes=float(np.mean([x.point.complexity for x in valid])) if valid else None)
         out.append(row)
-    return dict(levels=out)
+    # 0.13.5: the front by size decile of max_nodes, and the best error within
+    # 0.5 and 0.6 x max_nodes (reported for every guided fit).
+    deciles = []
+    for k in range(1, 11):
+        budget = max(1, int(round(k / 10 * engine.max_nodes)))
+        inside = [p for p in points if p.complexity <= budget]
+        deciles.append(dict(fraction=k / 10, budget=budget, front_points=len(inside),
+                            best_error=min((p.score for p in inside), default=None)))
+    best_at = {}
+    for f in (0.5, 0.6):
+        budget = max(1, int(round(f * engine.max_nodes)))
+        best_at[str(f)] = min((p.score for p in points if p.complexity <= budget), default=None)
+    return dict(levels=out, deciles=deciles, best_at=best_at)
+
+
+def _front_gains(snapshot, entries, max_nodes: int, eps: float = 1e-12) -> list:
+    """0.13.5 front credit: each entry's improvement of the front at its size or below.
+
+    ``snapshot`` is the archive's (nodes, error) pairs before the batch. The
+    gain of a valid entry of size ``s`` and error ``e`` is
+    ``max(0, log((b(s) + eps) / (e + eps)))`` (``eps``: ``reward_epsilon``), where ``b(s)`` is the best error of the
+    snapshot within ``s`` nodes, or, when no point is that small, the error
+    of its smallest point (the next point of the front). It is 0 on an empty
+    snapshot, for invalid entries and for anything already in the archive.
+    """
+    best = [math.inf] * (max_nodes + 2)
+    smallest = None
+    for nodes, error in snapshot:
+        k = min(max(int(nodes), 0), max_nodes + 1)
+        best[k] = min(best[k], error)
+        if smallest is None or (nodes, error) < smallest:
+            smallest = (nodes, error)
+    for k in range(1, len(best)):
+        best[k] = min(best[k], best[k - 1])
+    out = []
+    for entry in entries:
+        if entry is None or entry.point is None or smallest is None:
+            out.append(0.0)
+            continue
+        s = min(max(int(entry.point.complexity), 0), max_nodes + 1)
+        ref = best[s] if math.isfinite(best[s]) else smallest[1]
+        e = float(entry.point.score)
+        out.append(max(0.0, math.log((ref + eps) / (e + eps))) if math.isfinite(ref) and math.isfinite(e)
+                   else 0.0)
+    return out
 
 
 def _baseline_refine(ctx: Context, cache, points):

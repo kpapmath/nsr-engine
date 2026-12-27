@@ -221,9 +221,66 @@ def _extracts(add) -> bool | None:
     return None
 
 
+# 0.13.5: an exact oracle for the ties above. ``could_extract_minus_sign`` of
+# a sum with as many negative as positive terms is decided by SymPy's
+# canonical order of the sum and its negation; instead of sending the whole
+# tree to SymPy, only that sum is built (from its tuple form, which is the
+# evaluated expression) and asked. Off unless ``ORACLE`` is set (by
+# ``throughput.node_oracle``), so earlier runs count exactly as before.
+ORACLE = False
+ORACLE_STATS = {"calls": 0, "cached": 0}
+_ORACLE_CACHE: dict = {}
+
+
+def _to_sympy(e, sp):
+    tag = e[0]
+    if tag == "n":
+        return sp.Rational(e[2].numerator, e[2].denominator) if e[1] == "q" else sp.Float(e[2], 17)
+    if tag == "s":
+        return sp.Symbol(e[1])
+    if tag == "E":
+        return sp.E
+    if tag == "+":
+        return sp.Add(*[_to_sympy(a, sp) for a in e[1]])
+    if tag == "*":
+        return sp.Mul(*[_to_sympy(a, sp) for a in e[1]])
+    if tag == "^":
+        return sp.Pow(_to_sympy(e[1], sp), _to_sympy(e[2], sp))
+    fn = {"exp": sp.exp, "log": sp.log, "sin": sp.sin, "cos": sp.cos, "abs": sp.Abs, "re": sp.re}[e[1]]
+    return fn(_to_sympy(e[2], sp))
+
+
+def _oracle(e) -> bool:
+    """SymPy's ``could_extract_minus_sign`` of the expression ``e`` (exact)."""
+    key = _key(e)
+    hit = _ORACLE_CACHE.get(key)
+    if hit is not None:
+        ORACLE_STATS["cached"] += 1
+        return hit
+    import sympy as sp
+
+    ORACLE_STATS["calls"] += 1
+    try:
+        value = bool(_to_sympy(e, sp).could_extract_minus_sign())
+    except Exception as exc:  # noqa: BLE001 -- anything unexpected: leave it to SymPy
+        raise _Unknown("oracle") from exc
+    if len(_ORACLE_CACHE) > 200_000:
+        _ORACLE_CACHE.clear()
+    _ORACLE_CACHE[key] = value
+    return value
+
+
+def _decided(add) -> bool | None:
+    """``_extracts``, with ties decided by the oracle when it is on."""
+    ext = _extracts(add)
+    if ext is None and ORACLE:
+        return _oracle(add)
+    return ext
+
+
 def _extracts_any(e) -> bool | None:
     if e[0] == "+":
-        return _extracts(e)
+        return _decided(e)
     if e[0] == "*":
         c = e[1][0]
         return _is_num(c) and float(c[2]) < 0
@@ -247,7 +304,7 @@ def _inner_adds_safe(e, top=True) -> None:
     if tag in ("n", "s"):
         return
     if tag == "+":
-        if not top and _extracts(e) is not False:
+        if not top and _decided(e) is not False:
             raise _Unknown("abs_inner_sign")
         for a in e[1]:
             _inner_adds_safe(a, False)
@@ -522,7 +579,7 @@ def ABS(a):
     # signsimp: sums below the top that could flip are refused; the top flips.
     _inner_adds_safe(a)
     if a[0] == "+":
-        ext = _extracts(a)
+        ext = _decided(a)
         if ext is None:
             a = _canonical_sign(a)
         elif ext:

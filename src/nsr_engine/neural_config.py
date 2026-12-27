@@ -273,6 +273,12 @@ class SeparationConfig:
     # the node masks use it, the policy sees ``f`` at every decision, and the
     # policy-gradient baselines are kept per level. Needs ``node_budget``.
     size_targets: tuple[float, ...] = ()
+    # 0.13.5 Stage 4 (off: 0). Front-aware credit: a new structure's training
+    # reward gains this weight times ``max(0, log(b / e))``, its improvement
+    # of the archive's best error ``b`` at its own node count or below (the
+    # smallest point's error if none is that small). Sampling is unchanged;
+    # combines with ``size_targets``. Never part of final scoring.
+    front_credit_weight: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -314,6 +320,23 @@ class RunConfig:
     budget_mode: str = "wall"
     # 0.13.4: processes that fit a batch's candidates (1: in this process).
     workers: int = 1
+    # 0.13.5 Stage 1 (off by default): restart on collapse. When the mean
+    # new-structure rate of the last ``collapse_window`` batches (since the
+    # start or the last restart) is below ``collapse_rate`` and the separation
+    # collapse guard, if on, has no reset whose effect is still pending, a
+    # fresh policy and generator (seeded from ``random_state`` and the restart
+    # count) continue on the remaining budget, at most
+    # ``max_collapse_restarts`` times. The archive, front and every cache are
+    # kept. There is deliberately no stop on a flat best score.
+    restart_on_collapse: bool = False
+    collapse_window: int = 50
+    collapse_rate: float = 0.02
+    max_collapse_restarts: int = 3
+    # 0.13.5 Stage 3 (off by default): under ``budget_mode="work"`` with a wall
+    # safety limit and no ``max_solver_evaluations``, stop sampling at
+    # ``(1 - progressive.polish_reserve)`` of the wall limit and bound the
+    # polish by the wall limit, so the run ends within it plus one batch.
+    bounded_polish: bool = False
 
     @property
     def any(self) -> bool:
@@ -347,6 +370,21 @@ class ThroughputConfig:
     halving: float = 0.5
     halving_keep: float = 0.5
     lp_presolve: bool = True
+    # 0.13.5 Stage 2 (off by default). ``export_cache``: export results kept by
+    # structure and exact constants, so unchanged constants are never
+    # re-exported. ``child_halving``: successive halving over the candidates
+    # of one child search (``halving`` / ``halving_keep``). ``child_warm_rows``:
+    # each child-search LP starts its constraint set from the rows binding at
+    # the previous LP of that child (or of the slot's last search), with the
+    # same all-row optimum.
+    export_cache: bool = False
+    export_cache_size: int = 20_000
+    child_halving: bool = False
+    child_warm_rows: bool = False
+    # ``node_oracle``: the fast node count decides sign ties of sums by asking
+    # SymPy about that sum alone (``fast_nodes.ORACLE``), instead of sending
+    # the whole tree to SymPy; the counts are SymPy's.
+    node_oracle: bool = False
 
 
 @dataclass(frozen=True)
@@ -407,6 +445,14 @@ class FrontConfig:
     round_digits: int | None = None
     round_iterations: int = 20
     round_tolerance: float = 0.02
+    # 0.13.5 Stage 5: hold out the ``edge_levels`` outermost distinct levels of
+    # each input at each end (0: the ``edge_fraction`` rule of 0.13.4).
+    edge_levels: int = 0
+    # 0.13.5 Stage 6: ``"sequential"`` adds a third rounding candidate: the
+    # constants are rounded one at a time (largest magnitude first), every
+    # constant not yet rounded is refitted from there (``round_iterations``
+    # steps) after each.
+    round_method: str = "affine"
 
 
 # Run fields that never change the search (left out of the fingerprint).
@@ -430,6 +476,15 @@ _ADDED_0133 = {
 _ADDED_0134 = {
     "run": ("workers",),
     "separation": ("size_targets",),
+}
+
+_ADDED_0135 = {
+    "front": ("edge_levels", "round_method"),
+    "separation": ("front_credit_weight",),
+    "throughput": ("export_cache", "export_cache_size", "child_halving", "child_warm_rows",
+                   "node_oracle"),
+    "run": ("restart_on_collapse", "collapse_window", "collapse_rate", "max_collapse_restarts",
+            "bounded_polish"),
 }
 
 _ADDED_0131 = {
@@ -537,9 +592,14 @@ class NeuralDiscoveryConfig:
             raise ValueError("invalid run settings: checkpoints need checkpoint_path and a "
                              "nonnegative cadence, max_memory_mb must be positive, budget_mode "
                              "'wall', 'operations' or 'work', workers >= 1")
+        if r.collapse_window < 1 or not 0 < r.collapse_rate < 1 or r.max_collapse_restarts < 0:
+            raise ValueError("invalid run settings: collapse_window >= 1, collapse_rate in (0, 1), "
+                             "max_collapse_restarts >= 0")
         t = self.throughput
         if r.workers > 1 and (not t.enabled or self.recorder.enabled):
             raise ValueError("run.workers > 1 needs throughput.enabled (and no recorder)")
+        if sep.front_credit_weight < 0:
+            raise ValueError("separation.front_credit_weight must be nonnegative")
         if sep.size_targets and (not sep.node_budget or len(set(sep.size_targets)) != len(sep.size_targets)
                                  or any(not 0 < f <= 1 for f in sep.size_targets)):
             raise ValueError("separation.size_targets needs node_budget and distinct fractions in (0, 1]")
@@ -547,11 +607,14 @@ class NeuralDiscoveryConfig:
         if (not 0 < fr.edge_fraction < 0.5 or fr.edge_iterations < 0 or fr.edge_tolerance < 0
                 or (fr.round_digits is not None and not 1 <= fr.round_digits <= 15)
                 or fr.round_iterations < 0 or fr.round_tolerance < 0
-                or (fr.edge_tiebreak and not fr.edge_check)):
+                or (fr.edge_tiebreak and not fr.edge_check) or fr.edge_levels < 0
+                or fr.round_method not in ("affine", "sequential")):
             raise ValueError("invalid front settings: edge_fraction in (0, 0.5), nonnegative iterations "
                              "and tolerances, round_digits in 1-15 or None, edge_tiebreak needs edge_check")
         if self.exportable.max_invalid_starts < 0:
             raise ValueError("exportable.max_invalid_starts must be nonnegative")
+        if t.export_cache_size < 1:
+            raise ValueError("throughput.export_cache_size must be positive")
         if ((t.fit_rows is not None and t.fit_rows < 2) or not 0 <= t.halving < 1
                 or not 0 < t.halving_keep <= 1):
             raise ValueError("invalid throughput settings: fit_rows >= 2 or None, halving in [0, 1), "
@@ -587,7 +650,8 @@ class NeuralDiscoveryConfig:
         # Fields added in 0.13.1 are omitted at their defaults, so earlier
         # configs keep their dict form and fingerprint.
         for section, names in (list(_ADDED_0131.items()) + list(_ADDED_0132.items())
-                               + list(_ADDED_0133.items()) + list(_ADDED_0134.items())):
+                               + list(_ADDED_0133.items()) + list(_ADDED_0134.items())
+                               + list(_ADDED_0135.items())):
             if section not in data:
                 continue
             for name in names:

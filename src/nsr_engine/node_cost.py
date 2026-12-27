@@ -126,7 +126,8 @@ TIMES: _Counter = _Counter()      # seconds in the fast count and in SymPy count
 
 
 @lru_cache(maxsize=100_000)
-def _exported_nodes(tokens: tuple, features: tuple, pow_domain: str, time_limit: float):
+def _exported_nodes(tokens: tuple, features: tuple, pow_domain: str, time_limit: float, oracle=False):
+    # ``oracle`` (0.13.5, fast_nodes.ORACLE) is part of the key only.
     return _nodes(tokens, features, pow_domain, time_limit)
 
 
@@ -139,7 +140,10 @@ def exported_nodes(tokens: Sequence[str], features: Sequence[str], pow_domain: s
     SymPy where :mod:`nsr_engine.fast_nodes` knows the exported size (the same
     number), and cached by token tuple (bounded LRU).
     """
-    return _exported_nodes(tuple(tokens), tuple(features), pow_domain, float(time_limit))
+    from nsr_engine import fast_nodes
+
+    return _exported_nodes(tuple(tokens), tuple(features), pow_domain, float(time_limit),
+                           *((True,) if fast_nodes.ORACLE else ()))
 
 
 @lru_cache(maxsize=64)
@@ -320,8 +324,16 @@ def child_node_cost(rank: int, groups: int, child: int, tokens: tuple, features:
     return full - empty + 1
 
 
-@lru_cache(maxsize=50_000)
 def partial_nodes(tokens: tuple, features: tuple, pow_domain: str = "abs") -> int | None:
+    """See :func:`_partial_nodes` (cached by tokens, and by the 0.13.5 oracle mode)."""
+    from nsr_engine import fast_nodes
+
+    return _partial_nodes(tuple(tokens), tuple(features), pow_domain,
+                          *((True,) if fast_nodes.ORACLE else ()))
+
+
+@lru_cache(maxsize=50_000)
+def _partial_nodes(tokens: tuple, features: tuple, pow_domain: str = "abs", oracle=False) -> int | None:
     """Exact exported nodes of a partial tree whose open slots are placeholders.
 
     ``tokens`` is a complete prefix tree in which every slot still to be
