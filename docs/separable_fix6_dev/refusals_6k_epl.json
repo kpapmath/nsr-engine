@@ -1,0 +1,123 @@
+{
+ "args": {
+  "out": "docs/separable_fix6_dev/refusals_6k_epl.json",
+  "batches": 10,
+  "seed": 1101,
+  "ops": "exp,powC,log",
+  "set": "{}"
+ },
+ "unique": 239,
+ "where": {
+  "_partial_nodes:fold_constants": 29,
+  "_exported_nodes:fold_constants": 3,
+  "_export_new:check_literals": 1
+ },
+ "ops": {
+  "exp": 33,
+  "/": 33,
+  "log": 33,
+  "*": 32,
+  "powC": 32
+ },
+ "export_refusals": {
+  "serialization_range": 33,
+  "serialization_length": 22
+ },
+ "refused": {
+  "by_stage": {
+   "prefit": {
+    "constant_subtree_nonfinite": 1
+   },
+   "export": {
+    "serialization_range": 1
+   },
+   "promotion": {}
+  },
+  "seconds": {
+   "screen": 0.346
+  },
+  "counts": {
+   "screen_count": 2
+  },
+  "invalid_starts_per_unique": 4.029,
+  "checks": {
+   "range_starts": 23,
+   "range_trials": 256,
+   "range_proposals": 0,
+   "skipped_starts": 451,
+   "halving_groups": 12,
+   "halving_stopped": 31
+  }
+ },
+ "rejections": {
+  "generation": {
+   "domain_masked_leaves": 93,
+   "domain_unavoidable": 0
+  },
+  "prefit": {
+   "constant_subtree_nonfinite": 1
+  },
+  "fit": {
+   "no_finite_start": 15
+  },
+  "export": {
+   "node_cap": 36,
+   "serialization_range": 1,
+   "serialization_parity": 7,
+   "nonfinite relative residual": 4
+  },
+  "promotion": {
+   "nonfinite relative residual": 1
+  }
+ },
+ "start_families": {
+  "total": {
+   "default": 1368,
+   "scaled": 887,
+   "decomposition": 48,
+   "separation_vp_all": 30,
+   "safe": 450,
+   "safe_lp": 111,
+   "shrink": 1824,
+   "separation_vp": 3
+  },
+  "invalid": {
+   "default": 414,
+   "scaled": 308,
+   "safe": 91,
+   "shrink": 269,
+   "decomposition": 2,
+   "safe_lp": 3
+  },
+  "winner": {
+   "separation_vp_all": 13,
+   "least_squares": 104,
+   "safe": 12,
+   "default": 27,
+   "shrink": 27,
+   "scaled": 7,
+   "safe_lp": 18,
+   "decomposition": 5
+  },
+  "no_finite_start": {
+   "unseparated": 15
+  }
+ },
+ "invalid_causes": {
+  "nonfinite": 940,
+  "refused": 23,
+  "dead_structures": 0,
+  "dead_skipped_starts": 0,
+  "no_finite_start": {
+   "unseparated": 15
+  },
+  "range_refusals": 0,
+  "range_recovered": 0
+ },
+ "dead_starts": null,
+ "constant_range": null,
+ "per_unique": {
+  "serialization_range": 0.13807531380753138,
+  "serialization_length": 0.09205020920502092
+ }
+}

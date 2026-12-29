@@ -136,6 +136,8 @@ class Context:
         if x.enabled:
             problem.range_checks = x.range_checks
             problem.max_invalid_starts = x.max_invalid_starts
+            problem.dead_starts = x.dead_starts           # 0.13.6
+            problem.constant_range = x.constant_range     # 0.13.6
         if self.config.throughput.enabled and problem.fixed is None:
             problem.fixed = {}
         return problem
@@ -780,8 +782,45 @@ def _export_new(ctx: Context, entry: Entry) -> None:
         entry.point = ctx.point(entry, "screen")
     except _ERRORS as exc:
         reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-        ctx.rejections["export"][reason] += 1
-        raise _Rejected(reason) from exc
+        point = _range_fallback(ctx, entry, "screen", reason)
+        if point is None:
+            ctx.rejections["export"][reason] += 1
+            raise _Rejected(reason) from exc
+        entry.point = point
+
+
+_RANGE_REASONS = frozenset(("serialization_range", "constant_subtree_nonfinite", "serialization_length"))
+
+
+def _range_fallback(ctx: Context, entry: Entry, stage: str, reason: str):
+    """0.13.6 ``exportable.constant_range``: the best exportable iterate of the fit.
+
+    When the export refuses the fitted constants for their range, the fit's
+    earlier accepted iterates (best loss first) are exported instead; the
+    entry's state becomes the first one the export accepts. ``None`` if the
+    option is off, the reason is not a range refusal, or none exports.
+    """
+    x = ctx.config.exportable
+    state = entry.state
+    if not (x.enabled and x.constant_range) or reason not in _RANGE_REASONS or state is None or not state.trail:
+        return None
+    extra = ctx.stats.extra
+    extra["range_refusals"] = extra.get("range_refusals", 0) + 1
+    current = np.asarray(state.theta, dtype=np.float64)
+    for loss, theta in sorted(state.trail, key=lambda item: item[0]):
+        if np.array_equal(theta, current):
+            continue
+        trial = state.copy()
+        trial.theta, trial.loss = np.asarray(theta, dtype=np.float64).copy(), float(loss)
+        entry.state = trial
+        try:
+            point = ctx.point(entry, stage)
+        except _ERRORS:
+            continue
+        extra["range_recovered"] = extra.get("range_recovered", 0) + 1
+        return point
+    entry.state = state
+    return None
 
 
 def _fit_only(ctx: Context, entry: Entry, hint, linear, vp) -> None:
@@ -807,10 +846,14 @@ def _arity_map(engine) -> dict:
     return arity
 
 
-def promote(ctx: Context, entries: list[Entry], iterations: int, stage: int) -> int:
-    """Warm-started extra iterations for each entry. Never loses the incumbent."""
+def promote(ctx: Context, entries: list[Entry], iterations: int, stage: int, full=None) -> int:
+    """Warm-started extra iterations for each entry. Never loses the incumbent.
+
+    ``full`` (0.13.6, inline polish): fit on all rows during the search too
+    (throughput path; without throughput every promotion uses all rows).
+    """
     if ctx.config.throughput.enabled:
-        return _promote_throughput(ctx, entries, iterations, stage)
+        return _promote_throughput(ctx, entries, iterations, stage, full)
     done = 0
     for entry in entries:
         if ctx.out_of_budget():
@@ -832,9 +875,13 @@ def promote(ctx: Context, entries: list[Entry], iterations: int, stage: int) -> 
                 entry.point = ctx.point(entry, f"promotion{stage}")
             except _ERRORS as exc:
                 reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-                ctx.rejections["promotion"][reason] += 1
-                entry.state, entry.point = old_state, old_point
-                _refused_time(ctx, "promotion", reason, time.perf_counter() - t0)
+                point = _range_fallback(ctx, entry, f"promotion{stage}", reason)
+                if point is not None and point.score < old_point.score:
+                    entry.point = point
+                else:
+                    ctx.rejections["promotion"][reason] += 1
+                    entry.state, entry.point = old_state, old_point
+                    _refused_time(ctx, "promotion", reason, time.perf_counter() - t0)
         else:
             entry.state = new  # records iterations spent and convergence
         entry.stage = max(entry.stage, stage)
@@ -844,7 +891,7 @@ def promote(ctx: Context, entries: list[Entry], iterations: int, stage: int) -> 
     return done
 
 
-def _promote_throughput(ctx: Context, entries: list[Entry], iterations: int, stage: int) -> int:
+def _promote_throughput(ctx: Context, entries: list[Entry], iterations: int, stage: int, full=None) -> int:
     """``promote`` under ``throughput`` (0.13.4).
 
     During the search the fits use the search rows; the polish (after the
@@ -855,8 +902,8 @@ def _promote_throughput(ctx: Context, entries: list[Entry], iterations: int, sta
     order, as without the option.
     """
     t = ctx.config.throughput
-    full = not ctx.searching
-    halving = (ctx.searching and t.halving > 0 and len(entries) > 1 and iterations > 1)
+    full = (not ctx.searching) if full is None else full
+    halving = (ctx.searching and not full and t.halving > 0 and len(entries) > 1 and iterations > 1)
     first = min(iterations, max(1, math.ceil(t.halving * iterations))) if halving else iterations
     # The budget is checked once per group (and between halving phases), so the
     # group's fits are independent tasks (RunConfig.workers).
@@ -891,9 +938,13 @@ def _promote_throughput(ctx: Context, entries: list[Entry], iterations: int, sta
                 entry.point = ctx.point(entry, f"promotion{stage}")
             except _ERRORS as exc:
                 reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-                ctx.rejections["promotion"][reason] += 1
-                entry.state, entry.point = old_state, old_point
-                _refused_time(ctx, "promotion", reason, time.perf_counter() - t0 + seconds)
+                point = _range_fallback(ctx, entry, f"promotion{stage}", reason)
+                if point is not None and point.score < old_point.score:
+                    entry.point = point
+                else:
+                    ctx.rejections["promotion"][reason] += 1
+                    entry.state, entry.point = old_state, old_point
+                    _refused_time(ctx, "promotion", reason, time.perf_counter() - t0 + seconds)
         elif full and ctx.fit_subset is not None:
             # Keep the incumbent's constants; record the iterations spent.
             kept = entry.state.copy()
@@ -1030,6 +1081,22 @@ class ReplayBuffer:
         return merge([self.items[keys[i]][2] for i in sorted(picks)])
 
 
+def _level_advantages(values, valid, levels):
+    """Rewards standardized within each budget level (0.13.4 size targets, 0.13.6 caps).
+
+    A row's advantage depends only on the rewards of its own level, so an
+    episode of a small cap is compared with episodes of that cap only.
+    """
+    lv = torch.tensor(levels)
+    advantage = torch.zeros_like(values)
+    for k in sorted(set(levels)):
+        rows = valid & (lv == k)
+        if rows.any():
+            dense = values[rows]
+            advantage[rows] = (dense - dense.mean()) / dense.std(unbiased=False).clamp_min(1e-6)
+    return advantage
+
+
 def _update(engine, policy, optimizer, trace, rewards, entropy_weight, replay_trace, replay_weight,
             extra=None, kinds=None, levels=None):
     metrics = {}
@@ -1074,13 +1141,7 @@ def _update(engine, policy, optimizer, trace, rewards, entropy_weight, replay_tr
         loss -= part.mean()
     elif engine.reinforce_all_valid and levels is not None:
         # 0.13.4: standardized within each budget level.
-        lv = torch.tensor(levels)
-        advantage = torch.zeros_like(values)
-        for k in sorted(set(levels)):
-            rows = valid & (lv == k)
-            if rows.any():
-                dense = values[rows]
-                advantage[rows] = (dense - dense.mean()) / dense.std(unbiased=False).clamp_min(1e-6)
+        advantage = _level_advantages(values, valid, levels)
         loss -= (advantage[valid].detach() * replay.log_prob[valid]).mean()
     elif engine.reinforce_all_valid:
         dense = values[valid]
@@ -1427,6 +1488,12 @@ def build_policy(engine, config, lib, features, matrix, y, seed):
             feature_tokens=c.feature_tokens, decomposition=k if k.enabled else None,
             binary_ops=engine.binary_ops,
             separation=config.separation if config.separation.enabled else None)
+        if policy.size_embed is None and (
+                _size_caps(engine, config.run)[0] is not None
+                or (config.separation.enabled and config.separation.gap_targets > 0)):
+            # 0.13.6 Stage 5: the episode's node budget is an input of the
+            # policy, as for size targets (created last, as there).
+            policy.size_embed = torch.nn.Linear(1, engine.hidden_dim)
     if c.enabled:
         policy.summary = summarize(matrix, y, max_rows=c.max_rows, seed=engine.random_state)
         if c.pretrained:
@@ -1454,6 +1521,8 @@ def discover_guided(engine, X, y, config):
 
     previous_oracle = fast_nodes.ORACLE
     fast_nodes.ORACLE = bool(t.enabled and t.node_oracle)
+    previous_direct = relative.LP_DIRECT["on"]
+    relative.LP_DIRECT["on"] = bool(t.enabled and t.lp_direct)      # 0.13.6
     from nsr_engine import timers as _timers
 
     depth = len(_timers.TIMERS.stack)
@@ -1467,6 +1536,7 @@ def discover_guided(engine, X, y, config):
         export_guard.set_debug_log(None)
         relative.LP_OPTIONS.clear()
         relative.LP_OPTIONS.update(previous_lp)
+        relative.LP_DIRECT["on"] = previous_direct
         fast_nodes.ORACLE = previous_oracle
 
 
@@ -1655,6 +1725,7 @@ def _discover_guided(engine, X, y, config):
     # a decision of the search; resume restores every stream exactly.
     run = config.run
     refusals = export_guard.snapshot()
+    refusals_by_source = dict(export_guard.BY_SOURCE)
     memory = run_state.MemoryGuard(run.max_memory_mb)
     stop_reason = None
     resumed = None
@@ -1692,6 +1763,16 @@ def _discover_guided(engine, X, y, config):
         watch = resumed["locals"].get("watch", watch)
         novelty_base = resumed["locals"].get("novelty_base")
     checkpoints = dict(count=0, seconds=0.0, last=time.perf_counter())
+    # 0.13.6 Stage 5: caller caps (None unless more than the single cap
+    # max_nodes) and the gap-target record.
+    caps, cap_shares = _size_caps(engine, run)
+    gaps = [] if sep.enabled and sep.gap_targets > 0 else None
+    cap_counts = Counter()
+    inline = dict(work=0, events=0, polished=0, improved=0, budget_stops=0, gains=[], done={})
+    if resumed is not None:
+        inline = resumed["locals"].get("inline", inline)
+        gaps = resumed["locals"].get("gaps", gaps)
+        cap_counts = resumed["locals"].get("cap_counts", cap_counts)
     restart = policy = generator = optimizer = buffer = entropy_weight = rolling = None
 
     def checkpoint(next_local=None, final=False):
@@ -1707,7 +1788,7 @@ def _discover_guided(engine, X, y, config):
                             iteration=iteration, restart=restart, health=health, credit=credit,
                             policy=policy, generator=generator, optimizer=optimizer, buffer=buffer,
                             entropy_weight=entropy_weight, rolling=rolling,
-                            watch=watch, novelty_base=novelty_base,
+                            watch=watch, novelty_base=novelty_base, gaps=gaps, cap_counts=cap_counts, inline=inline,
                             refusals_total=dict(export_guard.since(refusals))))
             if ctx.separation is not None and sep.separate:
                 state["analysis"] = analysis
@@ -1809,6 +1890,14 @@ def _discover_guided(engine, X, y, config):
                 levels = draw.integers(len(sep.size_targets), size=count).tolist()
                 env.row_budgets = [max(1, int(round(sep.size_targets[k] * engine.max_nodes)))
                                    for k in levels]
+            elif caps is not None or gaps is not None:
+                # 0.13.6 Stage 5: caller caps (fixed shares) and gap-directed budgets.
+                levels, env.row_budgets, gap_info = _episode_budgets(
+                    engine, caps, cap_shares, gaps, sep.gap_targets, count, iteration, cache)
+                env.cap_min_room = caps is not None
+                cap_counts.update(str(caps[k]) if k < len(caps or ()) else "gap" for k in levels)
+                if gap_info is not None:
+                    gaps.append(dict(batch=iteration, **gap_info))
             trace = policy.sample(count, engine.max_len, engine.max_depth,
                                   engine.search_max_free_consts, generator, env)
             engine.last_trace_ = trace
@@ -1985,6 +2074,11 @@ def _discover_guided(engine, X, y, config):
                                              x.point.complexity // max(1, engine.max_nodes // 4),
                                              credit.trace(x.key))
                     metrics["delayed_credit"] = dict(credit.stats)
+            if run.inline_polish > 0 and (iteration + 1) % run.inline_polish_every == 0:
+                # 0.13.6 Stage 4: after this batch's rewards were used, so they
+                # are unchanged; later comparisons see the polished errors.
+                with section("inline_polish"):
+                    metrics["inline_polish"] = _inline_polish(ctx, cache, config, caps, inline)
             lap("train_promote")
             # Diversity and collapse diagnostics.
             n = len(trace.tokens)
@@ -2112,6 +2206,8 @@ def _discover_guided(engine, X, y, config):
     ctx.searching = False
     polish_started = time.perf_counter()
     polish_work = ctx.work()
+    gain_levels = _gain_levels(engine.max_nodes, caps)
+    best_before = _best_by_level(entries, gain_levels)
     timers.TIMERS.push("polish")
     if p.enabled:
         first = 1 if p.within_batch else 0
@@ -2121,6 +2217,13 @@ def _discover_guided(engine, X, y, config):
                             config, rng)
             promote(ctx, chosen, p.stage_iterations[k], k + 1)
     polish = dict(seconds=time.perf_counter() - polish_started, work=ctx.work() - polish_work)
+    # 0.13.6: the final polish's gain per size level (best fitting-row error
+    # at <= the level before and after it; reporting only).
+    best_after = _best_by_level(entries, gain_levels)
+    polish["gains"] = {str(k): dict(before=best_before[k], after=best_after[k],
+                                    log_gain=(math.log(best_before[k] / best_after[k])
+                                              if best_before[k] and best_after[k] else None))
+                       for k in gain_levels if best_before[k] is not None and best_after[k] is not None}
     if ctx.bounded_polish:
         polish.update(bounded=True, wall_limit=p.max_wall_seconds,
                       ended_at=round(time.perf_counter() - ctx.started, 3),
@@ -2139,7 +2242,7 @@ def _discover_guided(engine, X, y, config):
     # 0.13.4 Stage 4b: checks of the returned formulas, after the search.
     front_checks = {}
     fr = config.front
-    if fr.edge_check or fr.round_digits is not None:
+    if fr.edge_check or fr.round_digits is not None or fr.print_digits is not None:
         from nsr_engine import front_checks as checks
         from nsr_engine.freeconst import FitStats
 
@@ -2150,6 +2253,11 @@ def _discover_guided(engine, X, y, config):
                 front_checks["edge"] = checks.check_edges(ctx, points, cache, fr)
             if fr.round_digits is not None:
                 points, front_checks["rounding"] = checks.round_points(ctx, points, cache, fr)
+            if fr.print_digits is not None:
+                # 0.13.6 Stage 6: a printed version of every point, the point unchanged.
+                # Not bounded by the wall limit (it follows the polish); its
+                # seconds are reported in front_checks["printed"].
+                front_checks["printed"] = checks.printed_versions(ctx, points, cache, fr)
             front_checks["work"] = {k: ctx.stats.extra.get(k, 0) for k in _WORK_KEYS}
         finally:
             ctx.stats = search_stats
@@ -2183,14 +2291,29 @@ def _discover_guided(engine, X, y, config):
             ctx.export_cache_stats, size=len(ctx.export_cache)))),
         **({} if ctx.separation is None or not ctx.separation.counter.get("child_lp_fits") else dict(
             child_lp={k: ctx.separation.counter.get(k, 0) for k in (
-                "child_lp_fits", "child_lp_calls", "child_lp_seconds", "child_halving_groups",
-                "child_halving_stopped", "child_warm_lps")})),
+                "child_lp_fits", "child_lp_calls", "child_lp_seconds", "child_slp_seconds",
+                "child_halving_groups", "child_halving_stopped", "child_warm_lps", "child_fit_fits",
+                "child_fit_lp_calls", "child_fit_lp_seconds", "child_fit_rows")})),
         **({} if ctx.separation is None else dict(separation_counters={
             k: (dict(v) if isinstance(v, dict) else v) for k, v in ctx.separation.counter.items()})),
         **({} if ctx.separation is None or not sep.child_search else dict(
             child_cache={k: ctx.separation.counter.get(k, 0) for k in (
                 "child_cache_offers", "child_cache_wins", "child_cache_duplicates",
                 "child_cache_skipped")})),
+        **({} if caps is None else dict(size_caps=dict(
+            caps=list(caps), shares=list(cap_shares), episodes=dict(cap_counts),
+            best={str(c): min((x.point.score for x in entries if x.point is not None
+                               and x.point.complexity <= c), default=None) for c in caps}))),
+        **({} if not run.inline_polish else dict(inline_polish={k: v for k, v in inline.items() if k != "done"})),
+        **({} if gaps is None else dict(gap_targets=dict(
+            episodes=sum(len(g["budgets"]) for g in gaps), batches=gaps))),
+        invalid_causes=dict(nonfinite=stats.extra.get("invalid_nonfinite", 0),
+                            refused=stats.extra.get("invalid_refused", 0),
+                            dead_structures=stats.extra.get("dead_structures", 0),
+                            dead_skipped_starts=stats.extra.get("dead_skipped_starts", 0),
+                            no_finite_start=dict(ctx.start_families["no_finite_start"]),
+                            range_refusals=stats.extra.get("range_refusals", 0),
+                            range_recovered=stats.extra.get("range_recovered", 0)),
         export_resettled=stats.extra.get("export_resettled", 0),
         recorder=None if ctx.recorder is None else ctx.recorder.summary(),
         # 0.13.3: why sampling stopped, the process's peak resident memory and
@@ -2198,6 +2321,8 @@ def _discover_guided(engine, X, y, config):
         stop_reason=stop_reason, peak_rss_mb=round(run_state.peak_rss_mb(), 1),
         peak_memory_mb=round(memory.highest, 1),
         export_refusals=export_guard.since(refusals),
+        export_refusals_by_source={k: v - refusals_by_source.get(k, 0) for k, v in export_guard.BY_SOURCE.items()
+                                   if v - refusals_by_source.get(k, 0)},
         # 0.13.4: exclusive seconds by stage of this fit (``other``: outside
         # every section), and by full section path.
         # 0.13.4: export-guard refusals by stage (prefit: before any fit, export:
@@ -2242,6 +2367,158 @@ def _discover_guided(engine, X, y, config):
     if run.checkpoint_path:
         checkpoint(final=True)
     return front
+
+
+def _inline_polish(ctx: Context, cache, config, caps, state) -> dict:
+    """0.13.6 Stage 4: polish the archive's best point within each size level.
+
+    Levels: the deciles of ``max_nodes`` and the caller's caps. Each chosen
+    entry (once per set of constants) gets the final polish's last stage
+    (``progressive.stage_iterations[-1]`` steps) on all fitting rows, while
+    the work spent on inline polish stays within ``run.inline_polish`` of the
+    run's work so far (work units: deterministic under ``budget_mode="work"``).
+    """
+    engine, p = ctx.engine, config.progressive
+    share = config.run.inline_polish
+    max_nodes = engine.max_nodes
+    levels = sorted({max(1, int(round(k / 10 * max_nodes))) for k in range(1, 11)} | set(caps or ()))
+    pool = [x for x in cache.values() if x.point is not None and x.state is not None
+            and x.program is not None and x.program.n_params]
+    chosen, seen = [], set()
+    for level in levels:
+        inside = [x for x in pool if x.point.complexity <= level]
+        if not inside:
+            continue
+        best = min(inside, key=lambda x: (x.point.score, x.point.complexity, x.key))
+        if id(best) in seen:
+            continue
+        seen.add(id(best))
+        mark = np.asarray(best.state.theta, dtype=np.float64).tobytes()
+        if state["done"].get(best.key) == mark:
+            continue                    # already polished at these constants
+        chosen.append(best)
+    state["events"] += 1
+    record = dict(levels=len(levels), chosen=len(chosen), polished=0, improved=0)
+    stage = len(p.stage_iterations)
+    for entry in chosen:
+        if state["work"] >= share * ctx.work():
+            state["budget_stops"] += 1
+            record["budget_stop"] = True
+            break
+        before_work, before = ctx.work(), entry.point.score
+        promote(ctx, [entry], p.stage_iterations[-1], stage, full=True)
+        state["work"] += ctx.work() - before_work
+        state["polished"] += 1
+        record["polished"] += 1
+        state["done"][entry.key] = np.asarray(entry.state.theta, dtype=np.float64).tobytes()
+        if entry.point is not None and entry.point.score < before:
+            state["improved"] += 1
+            record["improved"] += 1
+            gain = float(math.log(before / entry.point.score)) if entry.point.score > 0 else None
+            state["gains"].append(dict(nodes=int(entry.point.complexity), before=float(before),
+                                       after=float(entry.point.score), log_gain=gain))
+    record["work"] = state["work"]
+    return record
+
+
+def _gain_levels(max_nodes, caps):
+    """Size levels of the final-polish gain report: 0.4/0.5/0.6/1.0 x max_nodes and the caps."""
+    return sorted({max(1, int(round(f * max_nodes))) for f in (0.4, 0.5, 0.6, 1.0)} | set(caps or ()))
+
+
+def _best_by_level(entries, levels):
+    out = {}
+    for level in levels:
+        scores = [x.point.score for x in entries if x.point is not None and x.point.complexity <= level
+                  and np.isfinite(x.point.score)]
+        out[level] = float(min(scores)) if scores else None
+    return out
+
+
+def _size_caps(engine, run):
+    """0.13.6: the caller's caps and shares, or ``(None, None)`` when only ``max_nodes``."""
+    if run.size_caps is None:
+        return None, None
+    caps = tuple(int(c) for c in run.size_caps)
+    if max(caps) != engine.max_nodes:
+        raise ValueError("run.size_caps: the largest cap must equal max_nodes")
+    if caps == (engine.max_nodes,):
+        return None, None          # one cap, max_nodes: the run without the option
+    shares = tuple(float(v) for v in run.size_cap_shares) if run.size_cap_shares else (1.0,) * len(caps)
+    total = sum(shares)
+    return caps, tuple(v / total for v in shares)
+
+
+def _apportion(shares, count) -> list:
+    """Episodes per share for ``count`` episodes (largest remainder, ties in order)."""
+    raw = [s * count for s in shares]
+    out = [int(math.floor(v)) for v in raw]
+    rest = sorted(range(len(raw)), key=lambda k: (-(raw[k] - out[k]), k))
+    for k in rest[:count - sum(out)]:
+        out[k] += 1
+    return out
+
+
+def front_gaps(points, max_size: int) -> list:
+    """0.13.6: the front's gaps, largest first.
+
+    ``points`` are (nodes, error) pairs. The front is the points that no
+    smaller-or-equal point beats. For each pair of neighbouring front points
+    ``(a, b)`` with ``b`` at most ``max_size`` nodes and at least two nodes
+    apart, the gap's score is the drop in log error per node of distance,
+    ``(log e_a - log e_b) / (n_b - n_a)``. Returns ``(score, n_a, n_b)``.
+    """
+    front, best = [], math.inf
+    for nodes, error in sorted(points):
+        if error < best and math.isfinite(error) and error > 0:
+            front.append((int(nodes), float(error)))
+            best = error
+    out = []
+    for (na, ea), (nb, eb) in zip(front, front[1:]):
+        if nb <= max_size and nb - na >= 2:
+            out.append(((math.log(ea) - math.log(eb)) / (nb - na), na, nb))
+    return sorted(out, key=lambda g: (-g[0], g[1]))
+
+
+_GAP_TOP = 3     # gap episodes draw among this many largest gaps
+
+
+def _episode_budgets(engine, caps, shares, gaps, gap_share, count, iteration, cache):
+    """0.13.6 Stage 5: (levels, node budgets, gap record) of one batch's episodes.
+
+    Cap episodes: the caller's shares, apportioned per batch (within one
+    episode of the share) and placed in rows by a stream of their own. Gap
+    episodes (``gap_share``): a budget drawn uniformly inside one of the
+    current front's ``_GAP_TOP`` largest gaps; their level is the last one,
+    so they are compared with each other only.
+    """
+    draw = np.random.default_rng([engine.random_state, 7181, iteration])
+    caps = caps or (engine.max_nodes,)
+    shares = shares or (1.0,)
+    n_gap, info = 0, None
+    found = []
+    if gaps is not None:
+        points = [(x.point.complexity, x.point.score) for x in cache.values() if x.point is not None]
+        found = front_gaps(points, max(caps))[:_GAP_TOP]
+        if found:
+            n_gap = int(round(gap_share * count))
+    counts = _apportion(shares, count - n_gap)
+    levels = [k for k, c in enumerate(counts) for _ in range(c)]
+    budgets = [caps[k] for k in levels]
+    picks = []
+    for _ in range(n_gap):
+        score, na, nb = found[int(draw.integers(len(found)))]
+        b = int(draw.integers(na + 1, nb))       # strictly inside the gap
+        picks.append(b)
+        levels.append(len(caps))
+        budgets.append(b)
+    order = draw.permutation(len(levels))
+    levels = [int(levels[k]) for k in order]
+    budgets = [int(budgets[k]) for k in order]
+    if gaps is not None:
+        info = dict(gaps=[dict(score=round(g[0], 6), low=g[1], high=g[2]) for g in found],
+                    budgets=picks)
+    return levels, budgets, info
 
 
 _SIZE_FRACTIONS = (0.4, 0.6, 0.8, 1.0)

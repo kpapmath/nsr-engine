@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
@@ -1192,15 +1193,21 @@ def absolute_minimax(program, arrays, n: int, target: np.ndarray, starts, *, ite
         _, r, J = lin
         limit = radius * np.maximum(1.0, np.abs(theta))
         bounds = [(None, None)] * m if direct else [(-v, v) for v in limit]
+        lp_started = time.perf_counter()
         try:
             step = _step(r, J, bounds, rows, stats)
         except (ValueError, RuntimeError, ArithmeticError):
             if rows is every:
+                counter["lp_seconds"] = counter.get("lp_seconds", 0.0) + time.perf_counter() - lp_started
                 break
             try:          # a warm constraint set that failed: all rows, as without it
                 step = _step(r, J, bounds, every, stats)
             except (ValueError, RuntimeError, ArithmeticError):
+                counter["lp_seconds"] = counter.get("lp_seconds", 0.0) + time.perf_counter() - lp_started
                 break
+        # 0.13.6: seconds inside the step LPs (the ``lp`` timer sections), so the
+        # child-search counters and the timer table measure the same thing.
+        counter["lp_seconds"] = counter.get("lp_seconds", 0.0) + time.perf_counter() - lp_started
         if warm_rows and n > keep:
             with np.errstate(all="ignore"):
                 lin_err = np.abs(r + J @ step)

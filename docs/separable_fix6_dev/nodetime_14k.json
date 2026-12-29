@@ -1,0 +1,52 @@
+{
+ "args": {
+  "out": "docs/separable_fix6_dev/nodetime_14k.json",
+  "batches": 12,
+  "seed": 1101,
+  "grid": "14k",
+  "ops": "exp,powC",
+  "set": "{}"
+ },
+ "calls": {
+  "partial:ok": {
+   "n": 500,
+   "seconds": 34.21
+  },
+  "full:ok": {
+   "n": 97,
+   "seconds": 2.1
+  }
+ },
+ "slow": [],
+ "n_slow": 0,
+ "timers": {
+  "polish": 248.536,
+  "fit_lp": 55.914,
+  "export": 41.057,
+  "child_fit_lp": 38.412,
+  "node_count_sympy": 36.268,
+  "fit_least_squares": 31.894,
+  "sampling": 19.014,
+  "child_search_lp": 18.345,
+  "child_search": 16.081,
+  "fit_starts": 16.004,
+  "fit_line_search": 15.12,
+  "child_fit": 13.419,
+  "fit_jacobian": 10.567,
+  "train_promote_other": 5.862,
+  "cp_targets": 5.85,
+  "evaluate_other": 4.17,
+  "policy_update": 3.147,
+  "node_count_fast": 2.241,
+  "rewards": 2.108,
+  "export_guard": 1.536,
+  "fit_other": 0.952,
+  "promote_other": 0.896,
+  "separability_analysis": 0.85,
+  "setup": 0.502,
+  "diagnostics": 0.032,
+  "report": 0.002,
+  "other": 0.003,
+  "wall": 588.781
+ }
+}

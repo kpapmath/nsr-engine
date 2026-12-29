@@ -115,10 +115,17 @@ def row_of(path: str) -> str:
     leaf = parts[-1]
     if parts[0] == "polish":
         return "polish"
+    if "inline_polish" in parts:        # 0.13.6 Stage 4
+        return "inline_polish"
     if leaf in ("cp_als", "cp_refine", "nodes_fast", "nodes_sympy", "guard", "checkpoint"):
         return _ROWS[leaf]
-    if "child_search" in parts or "child_fit" in parts:
+    # 0.13.6: the child search and the other child fits (the log-root child on
+    # all rows, children without search) are separate rows; until 0.13.5 both
+    # were ``child_search_lp`` / ``child_search``.
+    if "child_search" in parts:
         return "child_search_lp" if leaf == "lp" else "child_search"
+    if "child_fit" in parts:
+        return "child_fit_lp" if leaf == "lp" else "child_fit"
     if "least_squares" in parts:
         return "fit_least_squares"
     if "start_eval" in parts:

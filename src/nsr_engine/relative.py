@@ -141,6 +141,64 @@ _LP_SECONDS = 60.0
 LP_OPTIONS: dict = {}
 
 
+# 0.13.6 (throughput.lp_direct): call HiGHS through scipy's own wrapper with the
+# model linprog would build, skipping linprog's input handling. Same model,
+# same options, same status checks: the same solution (tested).
+LP_DIRECT = {"on": False}
+
+
+def _direct_linprog(c, A_ub, b_ub, bounds, options):
+    """``linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=bounds, method="highs", options=options)``.
+
+    Reproduces scipy's HiGHS path (``_clean_inputs``, ``_linprog_highs``,
+    ``_check_result``) for this module's step LPs only: dense ``A_ub``, no
+    equality rows, bounds as (low, high) pairs with None for unbounded.
+    Returns ``(x, success)``.
+    """
+    from scipy.optimize._highs._highs_wrapper import _highs_wrapper
+    from scipy.optimize._linprog_highs import (_highs_to_scipy_status_message, _replace_inf,
+                                               HIGHS_OBJECTIVE_SENSE_MINIMIZE, HIGHS_SIMPLEX_CRASH_STRATEGY_OFF,
+                                               HIGHS_SIMPLEX_STRATEGY_DUAL, MESSAGE_LEVEL_NONE)
+    from scipy.optimize._linprog_util import _check_result
+    from scipy.sparse import csc_matrix
+
+    c = np.array(c, dtype=np.float64, copy=True).squeeze()
+    A = np.array(A_ub, dtype=np.float64, copy=True)
+    b = np.array(b_ub, dtype=np.float64, copy=True).squeeze()
+    bounds_clean = np.atleast_2d(np.array(bounds, dtype=float))
+    bounds_clean[np.isnan(bounds_clean[:, 0]), 0] = -np.inf
+    bounds_clean[np.isnan(bounds_clean[:, 1]), 1] = np.inf
+    lb, ub = bounds_clean.T.copy()
+    with np.errstate(invalid="ignore"):
+        lhs = -np.ones_like(b) * np.inf
+    lhs = np.concatenate((lhs, np.zeros(0)))
+    rhs = np.concatenate((b, np.zeros(0)))
+    M = csc_matrix(A)
+    opts = dict(presolve=True, time_limit=None, maxiter=None)
+    opts.update(options)
+    highs = {
+        'presolve': opts.pop("presolve"), 'sense': HIGHS_OBJECTIVE_SENSE_MINIMIZE, 'solver': None,
+        'time_limit': opts.pop("time_limit"), 'highs_debug_level': MESSAGE_LEVEL_NONE,
+        'dual_feasibility_tolerance': None, 'ipm_optimality_tolerance': None, 'log_to_console': False,
+        'mip_max_nodes': None, 'output_flag': False, 'primal_feasibility_tolerance': None,
+        'simplex_dual_edge_weight_strategy': None, 'simplex_strategy': HIGHS_SIMPLEX_STRATEGY_DUAL,
+        'simplex_crash_strategy': HIGHS_SIMPLEX_CRASH_STRATEGY_OFF,
+        'ipm_iteration_limit': opts.get("maxiter"), 'simplex_iteration_limit': opts.get("maxiter"),
+        'mip_rel_gap': None,
+    }
+    opts.pop("maxiter", None)
+    highs.update(opts)
+    rhs, lhs, lb, ub = _replace_inf(rhs), _replace_inf(lhs), _replace_inf(lb), _replace_inf(ub)
+    res = _highs_wrapper(c, M.indptr, M.indices, M.data, lhs, rhs, lb, ub, np.empty(0).astype(np.uint8),
+                         highs)
+    slack = np.array(res['slack'][:len(b)]) if 'slack' in res else None
+    con = np.array(res['slack'][len(b):]) if 'slack' in res else None
+    status, message = _highs_to_scipy_status_message(res.get('status', None), res.get('message', None))
+    x = np.array(res['x']) if 'x' in res else None
+    status, _ = _check_result(x, res.get('fun'), status, slack, con, bounds_clean, 1e-9, message, None)
+    return x, status == 0
+
+
 @timed("lp")
 def _step(r, jac, bounds, initial, stats):
     """Constraint generation with full-row separation and bounded fallback."""
@@ -155,18 +213,22 @@ def _step(r, jac, bounds, initial, stats):
         b = r[active]
         matrix = np.column_stack((np.vstack((a, -a)), -np.ones(2 * len(b))))
         _count(stats, "lp_calls")
-        result = linprog(
-            np.r_[np.zeros(m), 1.0], A_ub=matrix, b_ub=np.r_[-b, b],
-            bounds=bounds + [(0, None)], method="highs",
-            # A badly scaled LP can make HiGHS iterate indefinitely. Normal LPs
-            # here take under 40 simplex iterations, so a deterministic cap
-            # marks the pathological ones as failures independent of machine
-            # speed. The wall-clock limit is only a far backstop.
-            options={"maxiter": _LP_ITERATIONS, "time_limit": _LP_SECONDS, **LP_OPTIONS},
-        )
-        if not result.success or not np.isfinite(result.x).all():
+        # A badly scaled LP can make HiGHS iterate indefinitely. Normal LPs
+        # here take under 40 simplex iterations, so a deterministic cap marks
+        # the pathological ones as failures independent of machine speed. The
+        # wall-clock limit is only a far backstop.
+        options = {"maxiter": _LP_ITERATIONS, "time_limit": _LP_SECONDS, **LP_OPTIONS}
+        if LP_DIRECT["on"]:
+            x, success = _direct_linprog(np.r_[np.zeros(m), 1.0], matrix, np.r_[-b, b],
+                                         bounds + [(0, None)], options)
+        else:
+            result = linprog(np.r_[np.zeros(m), 1.0], A_ub=matrix, b_ub=np.r_[-b, b],
+                             bounds=bounds + [(0, None)], method="highs", options=options)
+            success = result.success
+            x = result.x if success else None     # 0.13.5: .x read only on success
+        if not success or x is None or not np.isfinite(x).all():
             raise ValueError("LP failed")
-        step, t = result.x[:-1], result.x[-1]
+        step, t = x[:-1], x[-1]
         errors = np.abs(r + jac @ step)
         if not np.isfinite(errors).all():
             raise ValueError("invalid linearization")

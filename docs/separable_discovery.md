@@ -2044,3 +2044,354 @@ test that ends within the wall limit plus one batch.
   `front_checks["edge"]["table"]` to inspect extrapolation. The benchmark
   shows no gain from it on planted data.
 
+
+## Real-sized throughput, exact node projection, fewer wasted fits, printed formulas (0.13.6)
+
+A downstream study ran 0.13.5 on four real 3-input targets (2,645-14,303
+fitting rows, `max_nodes=100`, 80 tokens, 35 free constants, 8.5 h wall
+stops). It reported: 261-445 batches per run (62-106 s per batch) instead
+of the 1,000 the 0.13.5 projection suggested; child-search LP time in
+`discovery_stats_["child_lp"]` that did not match the `child_search_lp`
+timer row; node projections that were often far from the exported size;
+many `serialization_range` refusals and invalid starts; a final polish that
+still improved the best formulas (so the search had left them under-fitted);
+empty front bands at 40-60 nodes; and printed constants that raised the
+error. 0.13.6 adds an option for each. All are off by default; with them
+off, 0.13.5 is reproduced token for token (the 0.11-0.13.5 golden and
+reproduction tests pass unchanged), and every new field is left out of
+`to_dict` and the fingerprint at its default.
+
+### Stage 1: real-sized fixture, timers, direct LPs
+
+**Fixture** (`examples/separable_fix6_fixture.py`). The real targets are not
+available here. The fixture matches their shape: a full 19 x 24 x 23 grid
+(10,488 points, 6,293 fitting rows after the 60/20/20 split) and a
+26 x 28 x 32 variant (13,977 fitting rows), with planted separable targets
+(`make_h`) or non-separable controls, and the brief's configuration (0.13.4
+`s12` + `restart_on_collapse` + `bounded_polish` + `node_oracle`,
+`SYMPY_CACHE_SIZE=20000`, `max_nodes=100`, 80 tokens, 35 free constants).
+
+20-batch profiles (`examples/separable_fix6_profile.py`, seed 1101, three
+profiles at once on 4 cores; development data, `docs/separable_fix6_dev/`):
+
+| fixture | wall s / batch (no polish) | CPU s / batch | child LPs / fit | ms / child LP | SymPy fallbacks | final polish s |
+|---|---|---|---|---|---|---|
+| 6k, `exp, powC` | 36.6 | 33.1 | 19.0 | 2.44 | 38% | 132 |
+| 14k, `exp, powC` | 46.0 | 41.0 | 18.8 | 1.13 | 36% | 301 |
+| 6k, `exp, powC, log` | 62.9 | 54.5 | 18.3 | 2.80 | 42% | 126 |
+
+The real runs averaged 62-106 s per batch over 261-445 batches. The
+fixture's first 20 batches are within a factor of 1.5 of the lower end
+only with `log` (63 s); without it they are cheaper. Per-batch cost grows
+with the archive: a long profile (6k, `exp, powC`, stopped at batch 78 to
+free the machine for the benchmark) took 33-34 CPU s per batch in batches
+0-29, 38-48 in batches 30-59 and 42-54 in batches 60-78 (under load from
+other profiles). At 50 s per batch, 8.5 h is about 610 batches, in line
+with the real runs. The 30-batch registered runs measure only the early
+cost. The largest rows of the 6k timer table were
+`cp_targets` (20%, the structured CP refinement, about 5 s per new tensor),
+the final polish (15%), sampling (14%), constant-fit LPs (11%), exports (8%)
+and child-search LPs (6.5%). On the 14k grid, SymPy node counts were 32% in
+one 20-batch profile (a few slow structures) but 6% in a 12-batch timing
+run of the same configuration (597 counts, 36 s, none over 1 s).
+
+**Timers.** The two child-LP numbers measured different things.
+`child_lp_seconds` timed the whole SLP of child-search fits only. The
+`child_search_lp` timer row counted LP time only, but it also included the
+LPs of `_child_fit` (notably `_log_child_fit`, which fits the whole log-root
+child on all fitting rows: 6k-14k rows per LP, against the child search's
+small level grid). Now `child_lp_seconds` is LP time only (timed inside
+`absolute_minimax`), the SLP total is `child_slp_seconds`, and `_child_fit`
+has its own counters (`child_fit_fits`, `child_fit_lp_calls`,
+`child_fit_lp_seconds`, `child_fit_rows`) and timer rows (`child_fit_lp`,
+`child_fit`). The timer table sums to the wall time: `other` was at most
+0.01% of the wall time in every profile (test: within 2%).
+
+**`ThroughputConfig.lp_direct`** (default off). The step LPs call SciPy's
+HiGHS wrapper directly, with the same matrix, bounds, options and status
+handling as `scipy.optimize.linprog(method="highs")`. That skips linprog's
+input validation and copying. The solutions are bitwise those of linprog
+(600 random LPs in development, 200 in the tests), so a run with it is
+identical to the run without. It saves 15-20% per LP (n=24: 0.99 to 0.82
+ms; n=456: 5.8 to 5.0 ms), about 2-3% of a batch. Child-search LP calls per
+fit were not reduced: an SLP iteration changes its trust region, so it
+needs a new LP, and HiGHS cannot be warm-started through SciPy.
+
+Not done: lazy exports and new fast node-count rules. Exports
+determine the archive's points and rewards, so exporting only what "can
+enter the front" changes the run (and needs the exported size it would
+skip). The most frequent fast-count fallbacks (`abs_inner_sign` 35%,
+`print_order`, `power_of_product`, `re_product`) need SymPy's sign
+normalisation inside `Abs` to be modelled exactly. At 6% of a 6k batch,
+that is not worth the risk of a mismatch.
+
+### Stage 2: node projection (`SeparationConfig.node_projection`)
+
+`"current"` (default) is the 0.13.5 running estimate, corrected exactly
+only near the limit. `"exact"` corrects it with the exact partial count
+(`node_cost.partial_nodes`, placeholders for open slots) at every
+`max_nodes // 16` tokens and at every child end, and records the exact
+count of the complete tree as the projection.
+
+Development (seed 1101, 10 batches, 6k fixture,
+`examples/separable_fix6_nodes.py`):
+
+| projection | structures | projected = exported | exported >= 10 below | projected = generic count | mean abs diff | node corrections |
+|---|---|---|---|---|---|---|
+| current | 212 | 15% | 27% | 25% | 28.4 | 650 |
+| exact | 199 | 53% | 20% | 100% | 15.0 | 3,204 |
+
+With `"exact"`, the projection is always the exported size *with generic
+constants*. What remains is the fitted constants. Structures of 75-175
+generic nodes exported as 1-8 nodes: the fit drives constants to values
+that SymPy folds away (a zero coefficient, an exponent that makes a factor
+constant), so the export is a much smaller formula than the one sampled. A
+token-level projection cannot know this before the fit, so the brief's
+targets (80% equal, under 5% far below) are not reachable by projection
+alone. The separated structures, where the child search fixes the
+constants, were 84% equal with none far below.
+
+### Stage 3: constant range and dead structures (`ExportableConfig`)
+
+Where the `serialization_range` refusals come from
+(`examples/separable_fix6_refusals.py`, 10 batches, `exp, powC, log`): 32
+of 33 came from node counts of partial trees with *generic* constants (a
+constant-only subtree such as `exp(exp(C))` that overflows at the generic
+value, in `fold_constants`), and only one from exporting fitted constants.
+They are now counted by source in
+`discovery_stats_["export_refusals_by_source"]` (`nodes:<reason>`,
+`export:<reason>`).
+
+**`constant_range`** (default off). The SLP keeps its last 8 accepted
+iterates. When the export refuses the fitted constants for their range
+(`serialization_range`, `constant_subtree_nonfinite`, `serialization_length`),
+the best earlier iterate that exports is used instead (at a screen, and at a
+promotion if it is better than the point it would replace). Counted in
+`invalid_causes` (`range_refusals`, `range_recovered`). It can only act on
+the exports of fitted constants, which were the small part above.
+
+**`dead_starts`** (default off). Before the start screen, the first start
+of each family is evaluated. If none is finite, the structure is dead: the
+remaining starts are not evaluated, and the structure is refused as before
+(the sampled tokens and the result are unchanged, only the starts skipped
+are saved). `invalid_causes` reports `nonfinite`, `refused`,
+`dead_structures`, `dead_skipped_starts` and the families with no finite
+start.
+
+### Stage 4: inline polish (`RunConfig.inline_polish`)
+
+`inline_polish` (a share of the work, default 0) and `inline_polish_every`
+(batches, default 25). Every period, the archive's best point at <= each
+decile of `max_nodes` (and at <= each caller cap) gets the final polish's
+last stage (`progressive.stage_iterations[-1]` steps on all fitting rows),
+once per set of constants, while the inline polish's work stays within the
+share of the run's work so far (work units, so deterministic under
+`budget_mode="work"`). Rewards already computed are not changed. It runs
+in its own timer row (`inline_polish`). `discovery_stats_["polish"]["gains"]`
+now reports the final polish's gain at 0.4, 0.5, 0.6 and 1.0 x
+`max_nodes` and at the caps (best fitting-row error before and after it).
+
+### Stage 5: size caps and gap targets
+
+**Why the 0.4-0.6 band is thin** (`examples/separable_fix6_bands.py`, seed
+6201, a noise-free planted 41-node target on the 6k fixture,
+`max_nodes=100`, 30 batches). Of 688 structures, 50 were projected and 56
+exported in the 40-60 band (8%), and 44 were refused for `node_cap`. The
+band's best point went from 0.135 after the search's own fit to 0.0749
+after the final polish. A further offline polish of every band structure
+(the final polish's last stage) changed it to 0.07491, and no band structure
+reached the planted formula (error 4e-15; none recovered it, none beat it).
+So the cause is *not sampled*: few structures land in the band, and the
+planted one is not among them. Under-fitting by the search (fixed by the
+final polish) is second; the budget's refusals are a minor part. Size caps
+and gap targets act on sampling; inline polish acts on the search's
+under-fitting.
+
+**`RunConfig.size_caps`** and **`size_cap_shares`** (default `None`). Each
+episode is sampled under one caller cap (the largest must be `max_nodes`).
+Shares are equal by default, and episodes are apportioned per batch by
+largest remainder. The cap is a policy input (a learned embedding of the
+cap's fraction, added to the hidden state). Node-aware budgets use it in
+place of `max_nodes`, including the minimum child room. Rewards are
+standardised within each cap's episodes (the 0.13.4 per-level mechanism),
+so a 60-node episode is compared only with 60-node episodes. One archive
+and one front are kept. `size_caps=(max_nodes,)` is the run without the
+option. Reported in `discovery_stats_["size_caps"]` (episodes and best
+error per cap).
+
+**`SeparationConfig.gap_targets`** (a share of episodes, default 0). Those
+episodes get a node budget drawn uniformly inside one of the current
+front's three largest gaps. A gap is the drop in log error between
+neighbouring front points, per node of distance, for neighbours at least 2
+nodes apart, at sizes <= the caps. The draw is seeded by `random_state` and
+the batch. Reported per batch in `discovery_stats_["gap_targets"]`.
+
+### Stage 6: printed formulas (`FrontConfig.print_digits`)
+
+When set, every returned point also gets `point.printed` (equation text,
+constants, training error, nodes, method, and the full, plain and
+sequential errors). The constants are rounded one at a time to
+`print_digits` significant digits, largest magnitude first. After each,
+the remaining constants are refitted on all fitting rows
+(`print_iterations` steps). Integer exponents are exact in the export and
+are not rounded. Plain rounding of the exported expression is kept only if
+it is strictly better on the training rows. A sequential version with more
+nodes than the point is not eligible: when the refit undoes a collapse of
+the fitted constants, it prints a different formula. The stored error is
+computed from the printed text itself, so re-parsing it
+(`front_checks.parse_printed`) and evaluating reproduces the error. The
+point's own expression and score are unchanged.
+`ParetoFront.best(cap, use_printed=True)` selects on printed errors among
+points whose printed version is within the cap. A summary table is in
+`discovery_stats_["front_checks"]["printed"]`.
+
+### Stage 7: tests (`tests/test_fix6.py`)
+
+The timer table sums to wall time and the child-LP seconds agree. Direct
+LPs are bitwise linprog's and leave the run unchanged. Every new option off
+(and `size_caps=(max_nodes,)`) reproduces the default run token for token.
+The exact projection is the exact count of the complete tree. Dead starts
+leave the tokens unchanged and spend 3 starts instead of 9 on an
+overflowing structure. A structure whose merged constants overflow the
+export exports under `constant_range` (the best exportable iterate) and is
+refused without it. Inline polish leaves the batches before it unchanged
+and ends a bounded run within the wall limit plus one batch. Size-cap
+budgets are within their cap and honour the shares to within one episode,
+and small-cap advantages do not depend on larger-cap rewards. Gap targets
+lie inside the front's gaps and are deterministic. Printed models
+reproduce their error from text, plain rounding is never kept when worse,
+and points are unchanged. All new options run together.
+
+### Stage 8: the registered benchmark
+
+Pre-registered in `docs/separable_fix6_preregistration.md` (hashes in
+`docs/separable_fix6_runs/REGISTRATION`, amendments in `AMENDMENTS`), 118
+runs on the real-sized fixture, 30 batches each (15 for each arm-9 half),
+three at a time. Analysis: `examples/separable_fix6_analysis.py`, output
+`docs/separable_fix6_runs/analysis.json`.
+
+Two amendments were made during the runs. First, two crashes in secondary
+items of the analysis script were fixed after the first three runs; no
+endpoint changed. Second, a bug was found:
+`front_checks.expression_error` raised (instead of returning `inf`) when a
+printed formula was non-finite on a fitting row, which failed the whole
+fit. Two runs failed this way: `h60-6102-a5` and `t-6125-a8`. Both count as
+failures (infinite error) in the registered analysis. The bug is fixed
+after the runs (with a test). The post-hoc reruns of the two runs are
+reported separately below.
+
+**Success criteria** (each as registered):
+
+| stage | criterion | result |
+|---|---|---|
+| 1 | arm 2 >= 1,000 projected batches (suite h) and >= 600 (suite p), identical to arm 1 | **not met**: 733 (h), 1,249 (p); identical on 10/10 seeds (`a1r` = `a1` on 3/3) |
+| 2 | arm 3 projected = exported >= 80%, >= 10 below < 5%, no loss at cap 100 | **not met**: 51% and 16%; no loss |
+| 3 | arm 4 halves `serialization_range` refusals per unique (vs arm 3) | **not met**: 0.377 to 0.352 |
+| 4 | arm 5 gain against arm 4 at cap 100 | **not met**: 6 wins, 2 losses, 2 ties, Holm p = 1.0 |
+| 6 | printed selection within 5% of full precision on >= 90% of seeds | **met**: 9/10 (the tenth is the failed run) |
+| 5 | arm 7 or 8 gains at cap 60 against arms 5 and 9, <= 5% worse at 100 | **not met**; arm 9 does not beat arm 5 at cap 60 either (median 0.0787 vs 0.0785) |
+| controls | arms 3, 5 no more higher than lower test errors than arm 1 at each cap | **not met**: arm 3 at cap 60 (3 higher, 0 lower) and cap 100 (2, 1); arm 5 at cap 100 (2, 1); 3 sets only |
+
+**Throughput (endpoint 1).** Median projected batches in 8.5 h (one core,
+30-batch runs): suite h 737 (arm 1) and 733 (arm 2); suite p (13,977 rows)
+1,216 and 1,249. `lp_direct` cut the time per child LP from 2.37 to 2.11
+ms (18.1 LPs per fit in both), but that is too small to show in a batch.
+On suite h the largest timer rows were sampling (15%), SymPy node counts
+(13-14%), `cp_targets` (12%), the final polish (10-11%) and constant-fit
+LPs (10%). On suite p, the final polish was 27-29%. Suite p projects
+*more* batches than suite h: the fits use 200-row subsets, so the rows
+matter mainly in the polish, and its structures were cheaper. Peak memory
+was at most 1,625 MB.
+
+**Node projection (endpoint 3).** Pooled over suite h (about 6,000
+structures per arm): projected = exported 18.1% (arms 1, 2) and 51.3% (arm
+3); exported >= 10 below the projection 27.0% and 16.3%. `min_room_binds`
+per decision: 0.37 and 0.39. The rest is the fitted constants, as in
+development.
+
+**Test error, suite h (endpoint 4)**, median test max relative error:
+
+| arm | cap 50 | cap 60 | cap 100 |
+|---|---|---|---|
+| 1 `a1` (0.13.5) | 0.0863 | 0.0826 | 0.0672 |
+| 2 `a2` | 0.0863 | 0.0826 | 0.0672 |
+| 3 `a3` exact projection | 0.0866 | 0.0823 | 0.0606 |
+| 4 `a4` + constant range, dead starts | 0.1024 | 0.0912 | 0.0757 |
+| 5 `a5` + inline polish | 0.0997 | 0.0929 | 0.0665 |
+
+None of the twelve Holm-corrected contrasts is a gain or a loss. Two
+uncorrected results stand out. `a4 - a3` at cap 100: 1 win, 9 losses
+(p = 0.02, Holm p = 0.23). `a5 - a1` at cap 60: 2 wins, 8 losses (p = 0.11).
+No planted formula was recovered in any arm (0/10).
+
+**Printed formulas (endpoint 5).** With 4 digits, the printed selection's
+test error was within 5% of arm 5's full-precision selection on 9 of 10
+seeds, and on all 9 runs that finished. It was often slightly lower
+(0.0681 vs 0.0684, 0.0612 vs 0.0645): rounding and refitting does not cost
+accuracy at 4 digits.
+
+**Size caps (endpoint 6, suite t)**, median test error:
+
+| arm | cap 60 | cap 100 |
+|---|---|---|
+| 5 `a5` | 0.0785 | 0.0579 |
+| 7 `a7` size caps (60, 100) | 0.0761 | 0.0617 |
+| 8 `a8` + gap targets | 0.0968 | 0.0968 |
+| 9 two dedicated runs, merged | 0.0787 | 0.0674 |
+
+Arm 7 against arm 5: 7 wins, 3 losses at cap 60 (Holm p = 1.0), and 3 wins,
+7 losses at cap 100. Gap targets are a registered **loss**: against arm 5 at
+cap 100 (1 win, 9 losses, Holm p = 0.027) and against arm 9 at caps 60 and
+100 (Holm p = 0.035 and 0.016). Arm 7 split its episodes exactly (360 per
+cap per run); arm 8 gave 174 episodes per run to gap targets.
+
+**Secondary.**
+- `serialization_range` refusals per unique: arm 1 0.147, arm 3 0.377, arm
+  4 0.352. The exact projection makes about five times as many partial node
+  counts. Each count can hit `fold_constants` with generic constants, so
+  arm 3 counts more refusals, and nearly all come from node counts (for
+  example 0.24-0.41 per unique from counts, 0.004-0.02 from exports, arm 4).
+  These are counting events, not lost fits.
+- Invalid starts per unique: 5.11, 5.26 and 5.53 (arms 1, 3, 4).
+- Final-polish gain (log of the best training error before / after it):
+  arm 4 0.17 (cap 60) and 0.21 (cap 100); arm 5 0.003 and 0.013. Inline
+  polish moves almost all of the polish's gain into the search (10% of the
+  work, median 112 s more per run), but the selected formulas' test error
+  did not improve.
+- Best training error at <= 0.4 / 0.5 / 0.6 / 1.0 x `max_nodes`
+  (`front_by_size`), median: arm 1 0.162 / 0.085 / 0.080 / 0.060; arm 3
+  0.177 / 0.082 / 0.073 / 0.053; arm 5 0.192 / 0.085 / 0.085 / 0.055.
+- Controls (suite d, 3 sets): median cap-100 test error 0.268 (arm 1),
+  0.186 (arm 3), 0.242 (arm 5); at cap 60, 0.317, 0.340, 0.291.
+
+*Exploratory, not registered:* arm 4 changes two things at once.
+`dead_starts` skips only starts that would be non-finite anyway, but it
+changes the evaluation counts. `constant_range` replaces refused points
+with earlier, worse iterates. Either can make the runs diverge from arm 3
+after the first such structure. The two options were not benchmarked
+apart, so the uncorrected loss of arm 4 is not attributed to either.
+
+### Recommendations (0.13.6)
+
+* Use `front.print_digits=4` and `ParetoFront.best(cap, use_printed=True)`
+  when the formula will be used as printed. Its error is reproduced from
+  the text, and at 4 digits it costs nothing in test error.
+* `throughput.lp_direct` is safe (identical results) but saves little.
+* `separation.node_projection="exact"` makes the node budget honest about
+  generic sizes, at about 10% more CPU per batch. It did not change test
+  error. Use it when node budgets need to be predictable.
+* `exportable.constant_range`, `exportable.dead_starts` and
+  `run.inline_polish` are not recommended for accuracy. Inline polish only
+  moves the polish's gain into the search.
+* Do not use `separation.gap_targets`: it was a registered loss.
+  `run.size_caps` did not help at cap 60, and two dedicated runs did not
+  help either. Neither is recommended.
+* For long real runs, expect fewer batches than a short run projects:
+  per-batch cost grows with the archive.
+
+*Post hoc, outside the registered analysis:* with the `expression_error`
+fix, the two failed runs were rerun (`docs/separable_fix6_runs/posthoc/`).
+Both finished. On `h60-6102`, arm 5's cap-100 test error was 0.121 at full
+precision and 0.117 printed, so the printed criterion would hold on 10/10
+seeds. On `t-6125`, arm 8 gave 0.191 at cap 100 against arm 5's 0.089, in
+line with the registered loss of gap targets.

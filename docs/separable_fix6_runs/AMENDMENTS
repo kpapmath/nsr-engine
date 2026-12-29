@@ -1,0 +1,28 @@
+Amendments after the registered runs started (docs/separable_fix6_preregistration.md, "Rules fixed in advance").
+
+1. 2026-12-28T11:09:47Z, after the first three runs (h60-6101 a1, a2, a3). Their projected
+   batches, node-equality shares, polish gains and a1/a2 digest identity had been looked at;
+   no test error had: examples/separable_fix6_analysis.py crashed on two secondary,
+   descriptive items. Fixed only the crashes; no endpoint, test, rule or selection changed.
+   - budget_binds: _bind_share returns a dict (min_room, node); the median is now taken per key.
+   - _front_by_size: front_by_size stores lists of level records ("deciles", "levels"); it is now
+     read as such, at fractions 0.4, 0.5, 0.6 and 1.0 (as the secondary list registers).
+   sha256 before: 91d275ff6b893b78d3e9919628039dd450847fcc812dd55c2c4743fb18c5a68c
+   sha256 after:  fed565384acf702713953947c4316dcf81e41d7736281e4d938f28f4109b7a6b
+   Library code and the bench, queue and fixture scripts are unchanged (hashes in REGISTRATION).
+
+2. 2026-12-28T18:42:17Z, bug found during the runs (reported, not fixed while the queue runs):
+   h60-6102-a5 completed its 30 batches and then failed with "ValueError: nonfinite relative
+   residual". front_checks.expression_error (0.13.4) expects signed_relative to return non-finite
+   errors and map them to inf, but signed_relative raises. printed_versions (Stage 6) calls it on
+   every front point, so one printed formula that is non-finite on a fitting row (a rounded
+   constant at a pole or outside a domain) fails the whole fit. Every arm with print_digits
+   (a5, a7, a8, a9_60, a9_100) is exposed. Per the registered rules these runs count as failures
+   (inf error) in the registered analysis. The fix (expression_error returns inf on the error)
+   will be made after the last registered run; any rerun of the failed runs is post hoc and
+   reported apart from the registered analysis.
+
+3. 2026-12-29T01:34:54Z, after the last registered run and the registered analysis
+   (analysis.json): a second run failed the same way (t-6125-a8). Fixed
+   front_checks.expression_error (returns inf), with a test in tests/test_fix6.py. Reran
+   h60-6102-a5 and t-6125-a8 into posthoc/ (post hoc, not part of the registered analysis).

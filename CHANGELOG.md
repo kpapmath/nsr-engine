@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.13.6
+
+Real-sized throughput measurements, exact node projection, fewer wasted
+fits, inline polish, size caps and gap targets, and printed-precision
+formulas. All new options are off by default. With them off, 0.13.5 is
+reproduced token for token (the 0.11-0.13.5 golden and reproduction tests
+pass unchanged), and every new field is left out of `to_dict` and the
+fingerprint at its default. See
+[docs/separable_discovery.md](docs/separable_discovery.md#real-sized-throughput-exact-node-projection-fewer-wasted-fits-printed-formulas-0136).
+
+### Added
+
+- `ThroughputConfig.lp_direct`: the step LPs call SciPy's HiGHS wrapper
+  directly. The solutions are bitwise `linprog`'s, and each LP is 15-20%
+  faster.
+- `SeparationConfig.node_projection="exact"`: the sampler's node count is
+  corrected with exact partial counts at every `max_nodes // 16` tokens
+  and child end. The recorded projection is the exact count of the
+  complete tree.
+- `ExportableConfig.constant_range`: when the export refuses fitted
+  constants for their range, the best earlier exportable SLP iterate is
+  used. `ExportableConfig.dead_starts`: a structure whose first start of
+  every family is non-finite spends no more starts. `invalid_causes` in
+  `discovery_stats_`.
+- `RunConfig.inline_polish` / `inline_polish_every`: periodic polish of the
+  archive's best point at each size decile and caller cap, within a work
+  share.
+- `RunConfig.size_caps` / `size_cap_shares`: episodes sampled under caller
+  caps, given to the policy as an input, with rewards standardised per
+  cap; one archive and front. `SeparationConfig.gap_targets`: a share of
+  episodes with node budgets inside the current front's largest gaps.
+- `FrontConfig.print_digits` / `print_iterations`: a printed version of
+  every returned point (`point.printed`), by sequential rounding with
+  refits or plain rounding, whichever is better. It reproduces its stored
+  error from its text. `ParetoFront.best(..., use_printed=True)`.
+- `discovery_stats_`: export refusals by source
+  (`export_refusals_by_source`), child-fit LP counters, the final polish's
+  gain per size level (`polish["gains"]`), `size_caps`, `gap_targets`,
+  `inline_polish`.
+- `tests/test_fix6.py`. Real-sized fixture, profile and diagnostic scripts,
+  and the pre-registered benchmark: `examples/separable_fix6_*.py`,
+  `docs/separable_fix6_preregistration.md`, `docs/separable_fix6_runs/`.
+
+### Changed
+
+- Timers: `child_lp_seconds` is LP time only (the SLP total is
+  `child_slp_seconds`). The child-fit LPs have their own rows
+  (`child_fit_lp`, `child_fit`) and are no longer counted under
+  `child_search_lp`. The timer table sums to the wall time.
+
+### Fixed
+
+- `front_checks.expression_error` returns `inf` for a formula that is
+  non-finite on a fitting row instead of raising. Before, one such rounded
+  formula failed the whole fit (found in the benchmark; affects
+  `round_digits` and `print_digits`).
+
+### Measured
+
+Pre-registered: 118 runs on a real-sized fixture (6,292 and 13,977 fitting
+rows), 30-batch work budgets, 10 seeds per main arm. Two runs failed
+because of the bug above and count as failures.
+
+- **Throughput: not met.** About 735 projected batches in 8.5 h on 6,292
+  rows (target 1,000) and 1,250 on 13,977 rows (target 600). `lp_direct`
+  results were identical to 0.13.5 on 10/10 seeds, but too small a saving
+  to show per batch. Per-batch cost grows with the archive (about 33 to 50
+  CPU s by batch 70 in development), consistent with the real runs' 62-106
+  s.
+- **Node projection: not met.** Exact projection raised projected =
+  exported from 18% to 51% and cut ">= 10 below" from 27% to 16% (targets
+  80% and 5%). The rest is fitted constants that collapse subtrees, which
+  no projection can know before the fit. No change in test error.
+- **Refusals: not met.** Almost all `serialization_range` refusals come
+  from node counts with generic constants, not from fits. `constant_range`
+  acts only on the small export share (0.377 to 0.352 per unique).
+- **Inline polish: not met.** It takes up almost all of the final
+  polish's gain (0.21 to 0.013 in log error), but no test-error gain.
+- **Printed formulas: met.** At 4 digits, the printed selection was within
+  5% of full precision on 9/10 seeds (all 9 that finished; 10/10 with the
+  failed run rerun post hoc after the fix), often slightly better.
+- **Size caps: not met; gap targets: a loss.** `size_caps=(60, 100)`: no
+  significant change (7/10 wins at cap 60, 3/10 at cap 100). Gap targets
+  were worse than both the single run and two dedicated runs (Holm p <=
+  0.035). Two dedicated runs did not beat the single run either.
+- **Controls** (3 sets): not met at cap 60 for exact projection (3 higher,
+  0 lower).
+
 ## 0.13.5
 
 Restart on collapse, throughput work, bounded polish, front-aware credit,

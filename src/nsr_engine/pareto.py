@@ -96,6 +96,17 @@ class ParetoPoint:
     provenance: dict[str, Any] | None = None
 
     @property
+    def printed(self) -> dict | None:
+        """0.13.6: the printed-precision version (``front.print_digits``), or None.
+
+        A dict with ``equation`` (the printed text), ``constants``, ``error``
+        (the training error of that text, re-parsed), ``nodes``, ``digits``
+        and ``method`` (``"sequential"`` or ``"plain"``). The point's own
+        expression and score are the full-precision ones.
+        """
+        return (self.provenance or {}).get("printed")
+
+    @property
     def score(self) -> float:
         """Accuracy score used for Pareto dominance.
 
@@ -143,7 +154,7 @@ class ParetoFront:
         return ParetoFront(keep, empty_reason=self.empty_reason)
 
     def best(self, max_nodes: int | None = None, *, criterion: str | None = None,
-             edge_tolerance: float | None = None) -> ParetoPoint | None:
+             edge_tolerance: float | None = None, use_printed: bool = False) -> ParetoPoint | None:
         """The point with the best score within ``max_nodes`` (0.13.4).
 
         When the search ran with ``front.edge_tiebreak``, among the points
@@ -166,7 +177,32 @@ class ParetoFront:
 
         An edge score that is NaN counts as infinite. The result depends only
         on the points, so it is deterministic.
+
+        0.13.6: ``use_printed=True`` selects on the printed versions
+        (``front.print_digits``): among the points whose printed formula has
+        at most ``max_nodes`` nodes, the lowest printed error (ties: fewer
+        printed nodes). The returned point's ``printed["equation"]``
+        reproduces ``printed["error"]`` from its text alone. Raises
+        ``ValueError`` if no point has a printed version; ``criterion`` and
+        ``edge_tolerance`` must be left at their defaults.
         """
+        if use_printed:
+            if criterion is not None or edge_tolerance is not None:
+                raise ValueError("use_printed selects on printed errors only")
+            printed = [p for p in self.points if p.printed is not None]
+            if not printed:
+                raise ValueError("no point has a printed version (run with front.print_digits)")
+            inside = [p for p in printed if max_nodes is None or (
+                (p.printed.get("nodes") if p.printed.get("nodes") is not None else p.complexity) <= max_nodes)]
+            if not inside:
+                return None
+
+            def key(p):
+                e = p.printed.get("error")
+                e = float("inf") if e is None or e != e else e
+                n = p.printed.get("nodes") if p.printed.get("nodes") is not None else p.complexity
+                return (e, n, p.score)
+            return min(inside, key=key)
         if criterion not in (None, "error", "edge", "error_then_edge"):
             raise ValueError("criterion must be None, 'error', 'edge' or 'error_then_edge'")
         if edge_tolerance is not None and not edge_tolerance >= 0:

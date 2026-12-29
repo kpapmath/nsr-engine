@@ -138,7 +138,12 @@ def expression_error(ctx, expr) -> float:
     values = eval_sympy_on(expr, ctx.X_raw)
     if values is None:
         return math.inf
-    errors = signed_relative(np.asarray(values, dtype=np.float64), ctx.y_raw, ctx.objective_raw)
+    try:
+        errors = signed_relative(np.asarray(values, dtype=np.float64), ctx.y_raw, ctx.objective_raw)
+    except (ValueError, ArithmeticError):
+        # 0.13.6: signed_relative raises on a non-finite row (a rounded constant
+        # at a pole or outside a domain); that expression's error is inf.
+        return math.inf
     return float(np.max(np.abs(errors))) if np.isfinite(errors).all() else math.inf
 
 
@@ -202,6 +207,17 @@ def _sequential_path(ctx, entry, theta, digits, iterations):
     """0.13.5: round one constant at a time (largest magnitude first); after each,
     refit every constant not yet rounded from the current values. The exported expr."""
     from nsr_engine.guided import _ERRORS
+
+    final = _sequential_theta(ctx, entry, theta, digits, iterations)
+    try:
+        expr = ctx.export(entry.program, final)[0]
+    except _ERRORS:
+        return None
+    return round_constants(expr, digits)
+
+
+def _sequential_theta(ctx, entry, theta, digits, iterations) -> tuple:
+    """The rounded constants of :func:`_sequential_path` (0.13.6: shared with printing)."""
     from nsr_engine.progressive import FitState, advance
 
     program = entry.program
@@ -221,12 +237,35 @@ def _sequential_path(ctx, entry, theta, digits, iterations):
             continue
         z = advance(sub, FitState(z.copy(), loss, origin="round"), iterations).theta
         current = sub.expand(np.asarray(z, dtype=np.float64))
-    final = tuple(round_significant(float(t), digits) for t in current)
+    return tuple(round_significant(float(t), digits) for t in current)
+
+
+def _printed_expression(ctx, program, theta):
+    """The exported expression of ``theta`` (raw columns), or the same SymPy build
+    without the export's checks when they refuse it (a printed version is
+    scored from its own text, so it needs no parity or range check)."""
+    import sympy as sp
+
+    from nsr_engine.guided import _ERRORS
+
     try:
-        expr = ctx.export(program, final)[0]
+        return ctx.export(program, theta)[0]
+    except _ERRORS:
+        pass
+    try:
+        def leaf(name):
+            scale = ctx.x_scale.get(name, 1.0)
+            # Real symbols, as in the export: no re()/im() parts in the text.
+            symbol = sp.Symbol(name, real=True)
+            return symbol if scale == 1.0 else symbol * sp.nsimplify(1 / scale)
+
+        expr = program.to_sympy(theta, leaf, sp, exact=True)
+        if ctx.y_scale != 1.0:
+            expr = sp.nsimplify(ctx.y_scale) * expr
+        expr = parse_printed(str(expr), ctx.features)
+        return expr.xreplace({sp.Symbol(k): sp.Symbol(v) for k, v in zip(ctx.features, ctx.X_raw.columns)})
     except _ERRORS:
         return None
-    return round_constants(expr, digits)
 
 
 def round_points(ctx, points, cache, cfg) -> tuple[list, dict]:
@@ -269,3 +308,92 @@ def round_points(ctx, points, cache, cfg) -> tuple[list, dict]:
             new.provenance = dict(point.provenance, rounding=info)
             out.append(new)
     return out, dict(digits=digits, points=len(points), rounded=replaced, flagged=flagged)
+
+
+# -- printed precision (0.13.6 Stage 6) ---------------------------------------------------------
+
+def printed_versions(ctx, points, cache, cfg, deadline=None) -> dict:
+    """Attach a printed-precision version to every point (``provenance["printed"]``).
+
+    For each point: the constants are rounded one at a time to
+    ``cfg.print_digits`` significant digits, largest magnitude first; after
+    each, the constants not yet rounded are refitted for the run's objective
+    on all fitting rows with the search's solver (``cfg.print_iterations``
+    steps, :func:`_sequential_path`). Integer exponents are exact numbers in
+    the export and are not rounded. A sequential version with more nodes than
+    the point (the refit undid a collapse of the fitted constants) is not
+    eligible. The better of this and plain rounding of
+    the exported expression, by training error, is kept; plain rounding wins
+    only when it is strictly better. The stored error is computed from the
+    printed expression itself, so re-parsing the stored text reproduces it.
+    The point's own expression, constants and score are not changed.
+
+    ``deadline`` (a ``perf_counter`` time, bounded polish): points reached
+    after it get plain rounding only (``method="plain", budget=True``).
+    """
+    import time
+
+    import sympy as sp
+
+    from nsr_engine.discovery import node_count
+
+    digits = cfg.print_digits
+    rows, within = [], 0
+    started = time.perf_counter()
+    with section("print_digits"):
+        for point in points:
+            full = float(point.score)
+            plain = round_constants(point.sympy_expr, digits)
+            plain_error = expression_error(ctx, plain)
+            chosen, method, error = plain, "plain", plain_error
+            seq_error = seq_nodes = None
+            entry = cache.get(tuple((point.provenance or {}).get("prefix", ())))
+            late = deadline is not None and time.perf_counter() > deadline
+            if (not late and entry is not None and entry.program is not None and entry.program.n_params
+                    and point.theta):
+                try:
+                    final = _sequential_theta(ctx, entry, point.theta, digits, cfg.print_iterations)
+                    seq = _printed_expression(ctx, entry.program, final)
+                    seq = None if seq is None else round_constants(seq, digits)
+                except (ValueError, ArithmeticError, TypeError, RecursionError):
+                    seq = None
+                if seq is not None:
+                    seq_error = expression_error(ctx, seq)
+                    try:
+                        seq_nodes = node_count(parse_printed(str(seq), ctx.X_raw.columns), 10 ** 9)
+                    except ValueError:
+                        seq_nodes = None
+                    # A printed version prints the point's formula: a refit that
+                    # undoes a collapse of the fitted constants (more nodes than
+                    # the point) is not one.
+                    eligible = seq_nodes is not None and seq_nodes <= point.complexity
+                    if eligible and not seq_error > plain_error:      # plain only when strictly better
+                        chosen, method, error = seq, "sequential", seq_error
+            text = str(chosen)
+            # The stored error is that of the text as printed and re-parsed.
+            reparsed = parse_printed(text, ctx.X_raw.columns)
+            error = expression_error(ctx, reparsed)
+            try:
+                nodes = node_count(reparsed, 10 ** 9)
+            except ValueError:
+                nodes = None
+            info = dict(equation=text, digits=digits, error=error, nodes=nodes, method=method,
+                        constants=[float(f) for f in sorted(reparsed.atoms(sp.Float), key=lambda f: -abs(float(f)))],
+                        full_error=full, plain_error=plain_error, sequential_error=seq_error,
+                        sequential_nodes=seq_nodes,
+                        **({} if not late else dict(budget=True)))
+            point.provenance = dict(point.provenance or {}, printed=info)
+            ok = math.isfinite(error) and error <= full * 1.05 + 1e-15
+            within += ok
+            rows.append(dict(nodes=int(point.complexity), full_error=full, plain_error=plain_error,
+                             printed_error=error, method=method, within_5pct=bool(ok)))
+    return dict(digits=digits, points=len(points), within_5pct=within,
+                share_within_5pct=within / len(points) if points else None,
+                seconds=round(time.perf_counter() - started, 3), table=rows)
+
+
+def parse_printed(text: str, columns):
+    """A printed formula's text as a SymPy expression, with the columns as plain symbols."""
+    import sympy as sp
+
+    return sp.sympify(text, locals={str(c): sp.Symbol(str(c)) for c in columns})

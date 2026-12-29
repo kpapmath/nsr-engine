@@ -224,6 +224,7 @@ class Environment:
     z_scale: np.ndarray | None = None
     max_nodes: int | None = None              # exported-node cap (node-aware budgets)
     row_budgets: list | None = None           # 0.13.4 size targets: node budget per sampled row
+    cap_min_room: bool = False                # 0.13.6 size caps: min child room per row's cap
 
 
 def _summary_vector(target: np.ndarray | None, parent: np.ndarray, z: np.ndarray):
@@ -684,6 +685,12 @@ class GuidedPolicy(PrefixPolicy):
             min_leaf = nc.min_leaf
             min_nodes = max(min_leaf, math.ceil(cfg.min_child_room * max_nodes)) \
                 if cfg.min_child_room > 0 else min_leaf
+            # 0.13.6 size caps: the minimum child room is a share of the row's
+            # own cap (the episode's cap replaces max_nodes in every budget).
+            row_min = None
+            if getattr(env, "cap_min_room", False) and env.row_budgets is not None:
+                row_min = [max(min_leaf, math.ceil(cfg.min_child_room * c)) if cfg.min_child_room > 0
+                           else min_leaf for c in row_cap]
             nodes = [0] * size
             node_regions = [{} for _ in range(size)]
             frames = [[] for _ in range(size)]   # open policy subtrees: [start nodes, has feature, open args]
@@ -699,6 +706,10 @@ class GuidedPolicy(PrefixPolicy):
             n_vocab = len(self.arity)        # output tokens (the start token excluded)
             star = self.lib.token_to_id.get("*")
             node_counter = sep_env.counter if sep_env is not None else {}
+            exact_projection = getattr(cfg, "node_projection", "current") == "exact"
+            if exact_projection:
+                node_stride = max(1, max_nodes // 16)
+                next_check = [node_stride] * size
         # 0.13.4 size targets: per-row budget fraction seen by the policy.
         sizes = None
         if (trace is None and self.size_embed is not None and env is not None
@@ -724,7 +735,13 @@ class GuidedPolicy(PrefixPolicy):
             return (entry.parent, entry.arg) if 0 <= entry.parent < n_vocab else (None, 0)
 
         def near_limit(i):
-            """Whether the row's node room is within two correction strides of a limit."""
+            """Whether the row's node room is within two correction strides of a limit.
+
+            0.13.6 ``node_projection="exact"``: always, so the running count is
+            made exact at every stride and every completed child.
+            """
+            if exact_projection:
+                return True
             regions_i = stacks[i][-1].regions if stacks[i] else ()
             return node_slack_of(i, regions_i) <= 2 * node_stride
 
@@ -964,6 +981,8 @@ class GuidedPolicy(PrefixPolicy):
                     next_check.append(next_check[i])
                     stalled.append(stalled[i])
                     row_cap.append(row_cap[i])
+                    if row_min is not None:
+                        row_min.append(row_min[i])
                 if sizes is not None:
                     sizes.append(sizes[i])
                 pending_decomp.append(dict(pending_decomp[i]))
@@ -1102,7 +1121,7 @@ class GuidedPolicy(PrefixPolicy):
             if oracle is not None and set(v for g in oracle[1] for v in g) != set(variables):
                 oracle = None
             if entry.level == RANK:
-                feasible = [_feasible(r, 2, sep.avail, sep.free, depth, limit, min_room, *node_args(sep))
+                feasible = [_feasible(r, 2, sep.avail, sep.free, depth, limit, min_room, *node_args(sep, i))
                             for r in range(1, s.max_rank + 1)]
                 if node_on:
                     count_node_binds(feasible, [_feasible(r, 2, sep.avail, sep.free, depth, limit, min_room)
@@ -1133,7 +1152,7 @@ class GuidedPolicy(PrefixPolicy):
                 loose = [False] * G
                 for c, part in enumerate(parts[:G]):
                     feasible[c] = _feasible(sep.rank, len(part), sep.avail, sep.free, depth, limit,
-                                            min_room, *node_args(sep))
+                                            min_room, *node_args(sep, i))
                     if min_room > 1:
                         loose[c] = _feasible(sep.rank, len(part), sep.avail, sep.free, depth, limit)
                     mask[c] = feasible[c] and (oracle is None or part == oracle[1])
@@ -1163,15 +1182,18 @@ class GuidedPolicy(PrefixPolicy):
                 if node_on:
                     skel = layout_node_cost(sep.rank, len(sep.grouping), *sep.node_ctx, env.pow_domain)
                     loose = list(mask)
-                    mask = [ok and math.floor(v * (sep.node_avail - skel)) >= n_children * min_nodes
+                    mask = [ok and math.floor(v * (sep.node_avail - skel)) >= n_children * mn(i)
                             for ok, v in zip(mask, s.budget_splits)]
                     count_node_binds(mask, loose)
                 if any(mask):
                     return mask, None, None
             return [True] * len(s.budget_splits), None, None
 
-        def node_args(sep):
-            return (sep.node_avail, min_nodes) if node_on else ()
+        def node_args(sep, i):
+            return (sep.node_avail, mn(i)) if node_on else ()
+
+        def mn(i):
+            return min_nodes if row_min is None else row_min[i]
 
         def count_node_binds(feasible, loose):
             node_counter["node_decisions"] = node_counter.get("node_decisions", 0) + 1
@@ -1250,7 +1272,7 @@ class GuidedPolicy(PrefixPolicy):
                     node_spent += node_budgets[child]
                     node_regions[i][region] = node_base + node_spent
                     if greedy:
-                        node_regions[i][region] = node_base + node_room - min_nodes * (n_children - 1 - child)
+                        node_regions[i][region] = node_base + node_room - mn(i) * (n_children - 1 - child)
                     # A child is an argument of the skeleton's product.
                     ctx = (star, 0 if g < k - 1 else 1) if star is not None and k > 1 else (None, 0)
                 conds[i].append(None)
@@ -1366,7 +1388,7 @@ class GuidedPolicy(PrefixPolicy):
                                 ok = (tensor is not None and len(tensor.variables) >= 2
                                       and (self.separation.nested or entry.sep is None)
                                       and _feasible(1, 2, slack + 1, free, depth, limit, min_room,
-                                                    *((node_slack + min_leaf, min_nodes) if node_on else ())))
+                                                    *((node_slack + min_leaf, mn(i)) if node_on else ())))
                                 allowed.append(bool(ok))
                         elif builders is not None:
                             leaves = [k for k, ok in enumerate(allowed) if ok and not self.arity[k]]
@@ -1634,6 +1656,11 @@ class GuidedPolicy(PrefixPolicy):
             if node_on:
                 for i in range(size):
                     infos[i].projected_nodes = nodes[i]
+                    if exact_projection:
+                        # 0.13.6: the complete tree's exact count (generic constants).
+                        exact = partial_nodes(tuple(trees[i]), tuple(env.arrays), env.pow_domain)
+                        if exact is not None:
+                            infos[i].projected_nodes = exact
             env.infos = infos[:size]
             env.child_records = records
         return Trace(list(map(tuple, trees[:size])), decisions, total, entropy, extra)
@@ -1870,6 +1897,14 @@ def _child_fit(tokens, support, values, sep_env, env, hint_offset, hints):
                            iterations=sep_env.config.child_fit_iterations,
                            loss=sep_env.config.child_loss, counter=counter)
     _count_work(sep_env, counter, support.n)
+    if getattr(sep_env, "throughput", None) is not None:
+        # 0.13.6: the other child fits (log-root child, non-search children),
+        # the ``child_fit_lp`` timer row. Diagnostics only.
+        c = sep_env.counter
+        c["child_fit_fits"] = c.get("child_fit_fits", 0) + 1
+        c["child_fit_lp_calls"] = c.get("child_fit_lp_calls", 0) + counter.get("lp_calls", 0)
+        c["child_fit_lp_seconds"] = c.get("child_fit_lp_seconds", 0.0) + counter.get("lp_seconds", 0.0)
+        c["child_fit_rows"] = c.get("child_fit_rows", 0) + int(support.n or 0)
     return out
 
 
@@ -2129,7 +2164,10 @@ def _search_fit(tokens, support, values, sep_env, env, hint_offset, hints, extra
     if tp is not None:
         c["child_lp_fits"] = c.get("child_lp_fits", 0) + 1
         c["child_lp_calls"] = c.get("child_lp_calls", 0) + counter.get("lp_calls", 0)
-        c["child_lp_seconds"] = c.get("child_lp_seconds", 0.0) + time.perf_counter() - started
+        # 0.13.6: ``child_lp_seconds`` is the time inside the step LPs (the
+        # ``child_search_lp`` timer row); the whole SLP is ``child_slp_seconds``.
+        c["child_lp_seconds"] = c.get("child_lp_seconds", 0.0) + counter.get("lp_seconds", 0.0)
+        c["child_slp_seconds"] = c.get("child_slp_seconds", 0.0) + time.perf_counter() - started
         c["child_warm_lps"] = c.get("child_warm_lps", 0) + counter.get("warm_lps", 0)
     if state is not None and pred2 is not None:
         state["wrapped"] = np.asarray(theta2, dtype=np.float64)
