@@ -92,6 +92,17 @@ def _sympy_nodes(tokens, features, pow_domain, time_limit):
 
 def _nodes(tokens: tuple, features: tuple, pow_domain: str, time_limit: float):
     """Exported nodes: the fast count where it is known, otherwise SymPy."""
+    from nsr_engine import export_guard
+
+    source = export_guard.SOURCE["name"]
+    export_guard.SOURCE["name"] = "nodes"      # 0.13.6: refusals counted by source
+    try:
+        return _nodes_counted(tokens, features, pow_domain, time_limit)
+    finally:
+        export_guard.SOURCE["name"] = source
+
+
+def _nodes_counted(tokens: tuple, features: tuple, pow_domain: str, time_limit: float):
     from nsr_engine import fast_nodes
     from nsr_engine.export_guard import ExportRefused
 

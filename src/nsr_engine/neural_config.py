@@ -279,6 +279,17 @@ class SeparationConfig:
     # smallest point's error if none is that small). Sampling is unchanged;
     # combines with ``size_targets``. Never part of final scoring.
     front_credit_weight: float = 0.0
+    # 0.13.6 Stage 2 (default "current", unchanged): how the sampler projects
+    # the exported node count of a tree under construction. "exact" makes the
+    # running count exact (a partial export with placeholders) whenever a
+    # policy subtree or a separation child is completed, instead of only near a
+    # limit, so budgets follow SymPy's flattening and like-term merging.
+    node_projection: str = "current"
+    # 0.13.6 Stage 5.3 (off: 0). This share of every batch's episodes gets a
+    # node budget at the current front's largest gap (largest drop in log
+    # error per node between neighbouring front points, at sizes within the
+    # caller's caps); needs node_budget.
+    gap_targets: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -337,6 +348,21 @@ class RunConfig:
     # ``(1 - progressive.polish_reserve)`` of the wall limit and bound the
     # polish by the wall limit, so the run ends within it plus one batch.
     bounded_polish: bool = False
+    # 0.13.6 Stage 4 (off: 0). Every ``inline_polish_every`` batches, the
+    # archive's best point within each size decile of ``max_nodes`` (and each
+    # caller cap of ``size_caps``) gets the final polish's solver and
+    # iterations on all fitting rows, while the work spent on this stays
+    # within this share of the run's work so far. Past rewards are unchanged;
+    # only later comparisons (archive, front, novelty, credit) see the result.
+    inline_polish: float = 0.0
+    inline_polish_every: int = 25
+    # 0.13.6 Stage 5 (off: None). Caller-given node caps, each <= max_nodes,
+    # the largest equal to max_nodes. Every episode is sampled under one cap
+    # (its node budget, seen by the policy); ``size_cap_shares`` (default:
+    # equal) fixes the share of episodes per cap; the policy-gradient
+    # comparison set of an episode is the episodes of its own cap.
+    size_caps: tuple | None = None
+    size_cap_shares: tuple | None = None
 
     @property
     def any(self) -> bool:
@@ -385,6 +411,10 @@ class ThroughputConfig:
     # SymPy about that sum alone (``fast_nodes.ORACLE``), instead of sending
     # the whole tree to SymPy; the counts are SymPy's.
     node_oracle: bool = False
+    # 0.13.6 Stage 1 (off by default; result-identical when on):
+    # ``lp_direct``: the step LPs call HiGHS through scipy's wrapper with the
+    # model linprog builds, skipping linprog's input handling (same solution).
+    lp_direct: bool = False
 
 
 @dataclass(frozen=True)
@@ -407,6 +437,16 @@ class ExportableConfig:
     enabled: bool = False
     range_checks: bool = True
     max_invalid_starts: int = 3
+    # 0.13.6 Stage 3 (both off by default). ``constant_range``: every fitting
+    # step (SLP trial, least-squares proposal, start) is also checked against
+    # the export's own range test of the numbers SymPy builds (not only the
+    # float64 fold), and a step outside it is shortened until it is inside,
+    # so the fit returns the best exportable constants instead of a point the
+    # export refuses. ``dead_starts``: once every start family of a structure
+    # has produced a non-finite start and no start has been finite, its
+    # remaining starts are skipped (the structure is refused as before).
+    constant_range: bool = False
+    dead_starts: bool = False
 
 
 @dataclass(frozen=True)
@@ -453,6 +493,14 @@ class FrontConfig:
     # constant not yet rounded is refitted from there (``round_iterations``
     # steps) after each.
     round_method: str = "affine"
+    # 0.13.6 Stage 6 (off: None): after the final polish, every returned point
+    # also gets a printed version (``point.printed``): constants rounded one
+    # at a time to this many significant digits (largest magnitude first), the
+    # rest refitted after each (``print_iterations`` steps of the search's
+    # solver, all fitting rows); the better of that and plain rounding by
+    # training error. The point itself is not changed.
+    print_digits: int | None = None
+    print_iterations: int = 20
 
 
 # Run fields that never change the search (left out of the fingerprint).
@@ -487,6 +535,13 @@ _ADDED_0135 = {
             "bounded_polish"),
 }
 
+_ADDED_0136 = {
+    "front": ("print_digits", "print_iterations"),
+    "separation": ("node_projection", "gap_targets"),
+    "run": ("inline_polish", "inline_polish_every", "size_caps", "size_cap_shares"),
+    "exportable": ("constant_range", "dead_starts"),
+    "throughput": ("lp_direct",),
+}
 _ADDED_0131 = {
     "progressive": ("polish_reserve",),
     "domain": ("safe_starts", "stable_export"),
@@ -603,12 +658,33 @@ class NeuralDiscoveryConfig:
         if sep.size_targets and (not sep.node_budget or len(set(sep.size_targets)) != len(sep.size_targets)
                                  or any(not 0 < f <= 1 for f in sep.size_targets)):
             raise ValueError("separation.size_targets needs node_budget and distinct fractions in (0, 1]")
+        if (r.inline_polish < 0 or r.inline_polish >= 1 or r.inline_polish_every < 1
+                or (r.inline_polish > 0 and not p.enabled)):
+            raise ValueError("run.inline_polish must be in [0, 1) (needs progressive), "
+                             "inline_polish_every >= 1")
+        if r.size_caps is not None:
+            caps = tuple(r.size_caps)
+            if (not caps or len(set(caps)) != len(caps) or any(int(c) != c or c < 1 for c in caps)
+                    or not sep.enabled or not sep.node_budget or sep.size_targets):
+                raise ValueError("run.size_caps needs distinct positive integer caps, separation.node_budget "
+                                 "and no size_targets")
+            if r.size_cap_shares is not None and (
+                    len(r.size_cap_shares) != len(caps) or any(not v > 0 for v in r.size_cap_shares)):
+                raise ValueError("run.size_cap_shares needs one positive share per cap")
+        elif r.size_cap_shares is not None:
+            raise ValueError("run.size_cap_shares needs run.size_caps")
+        if sep.node_projection not in ("current", "exact"):
+            raise ValueError("separation.node_projection must be 'current' or 'exact'")
+        if not 0 <= sep.gap_targets < 1 or (sep.gap_targets > 0 and (not sep.node_budget or sep.size_targets)):
+            raise ValueError("separation.gap_targets must be in [0, 1), needs node_budget and no size_targets")
         fr = self.front
         if (not 0 < fr.edge_fraction < 0.5 or fr.edge_iterations < 0 or fr.edge_tolerance < 0
                 or (fr.round_digits is not None and not 1 <= fr.round_digits <= 15)
                 or fr.round_iterations < 0 or fr.round_tolerance < 0
                 or (fr.edge_tiebreak and not fr.edge_check) or fr.edge_levels < 0
-                or fr.round_method not in ("affine", "sequential")):
+                or fr.round_method not in ("affine", "sequential")
+                or (fr.print_digits is not None and not 1 <= fr.print_digits <= 15)
+                or fr.print_iterations < 0):
             raise ValueError("invalid front settings: edge_fraction in (0, 0.5), nonnegative iterations "
                              "and tolerances, round_digits in 1-15 or None, edge_tiebreak needs edge_check")
         if self.exportable.max_invalid_starts < 0:
@@ -651,7 +727,7 @@ class NeuralDiscoveryConfig:
         # configs keep their dict form and fingerprint.
         for section, names in (list(_ADDED_0131.items()) + list(_ADDED_0132.items())
                                + list(_ADDED_0133.items()) + list(_ADDED_0134.items())
-                               + list(_ADDED_0135.items())):
+                               + list(_ADDED_0135.items()) + list(_ADDED_0136.items())):
             if section not in data:
                 continue
             for name in names:

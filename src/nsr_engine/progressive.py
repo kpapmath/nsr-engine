@@ -40,10 +40,14 @@ class FitState:
     converged: bool = False
     origin: str = "start"
     history: list = field(default_factory=list)
+    # 0.13.6 (exportable.constant_range): the last accepted iterates, as
+    # (loss, theta), so an export refusal can fall back to the best of them.
+    trail: list | None = None
 
     def copy(self) -> "FitState":
         return FitState(self.theta.copy(), self.loss, self.radius, self.iterations,
-                        self.converged, self.origin, list(self.history))
+                        self.converged, self.origin, list(self.history),
+                        None if self.trail is None else list(self.trail))
 
 
 class Problem:
@@ -67,6 +71,8 @@ class Problem:
         # trials and proposals, and a cap on invalid starts per start family.
         self.range_checks = False
         self.max_invalid_starts = 0
+        self.dead_starts = False          # 0.13.6 exportable.dead_starts
+        self.constant_range = False       # 0.13.6 exportable.constant_range
         # 0.13.4 (throughput): values of parameter-free subtrees kept between
         # evaluations (bit-identical); None keeps the 0.13.3 evaluation.
         self.fixed: dict | None = None
@@ -125,6 +131,9 @@ class Problem:
         return residual, jac
 
 
+_TRAIL = 8   # 0.13.6: accepted iterates kept for an export fallback
+
+
 def advance(problem: Problem, state: FitState, iterations: int,
             deadline: float | None = None) -> FitState:
     """Run up to ``iterations`` more SLP iterations from ``state`` (not mutated)."""
@@ -133,6 +142,8 @@ def advance(problem: Problem, state: FitState, iterations: int,
         state.converged = state.converged or problem.m == 0 or state.loss == 0
         return state
     stats = problem.stats
+    if getattr(problem, "constant_range", False) and state.trail is None:
+        state.trail = [(float(state.loss), state.theta.copy())]
     for _ in range(iterations):
         if deadline is not None and time.perf_counter() > deadline:
             _count(stats, "deadline_exits")
@@ -162,6 +173,8 @@ def advance(problem: Problem, state: FitState, iterations: int,
                 continue
             if value < state.loss:
                 state.theta, state.loss = trial, value
+                if state.trail is not None:
+                    state.trail = (state.trail + [(float(value), trial.copy())])[-_TRAIL:]
                 break
         state.history.append(state.loss)
         if problem.direct or np.max(np.abs(step)) <= 1e-10 or state.loss == 0:
@@ -219,29 +232,60 @@ def screen(problem: Problem, starts: Sequence[np.ndarray], *, iterations: int,
     invalid_labels: dict = {}
     refusal = None
     skipped = 0
-    for start, label in zip(starts, labels):
-        start = np.asarray(start, dtype=np.float64)
-        if start.shape != (problem.m,):
+    for start in starts:
+        if np.asarray(start).shape != (problem.m,):
             raise ValueError("wrong number of starting constants")
+
+    def evaluate(start):
+        """(loss, refusal reason) of one start."""
+        reason = problem.refused(start) if problem.range_checks else None
+        if reason is not None:
+            _count(problem.stats, "range_starts")
+            return np.inf, reason
+        with section("start_eval"):
+            return problem.loss(start), None
+
+    probed: dict = {}
+    if getattr(problem, "dead_starts", False) and len(set(labels)) > 1:
+        # 0.13.6: the first start of every family first. If none is finite,
+        # the structure is dead: its other starts are not spent (it is
+        # refused below, as when no start is finite). Otherwise the starts are
+        # ranked in their usual order, reusing these values.
+        firsts = {}
+        for k, label in enumerate(labels):
+            firsts.setdefault(label, k)
+        for k in firsts.values():
+            probed[k] = evaluate(np.asarray(starts[k], dtype=np.float64))
+        if not any(np.isfinite(v) for v, _ in probed.values()):
+            for k in sorted(probed):
+                value, reason = probed[k]
+                refusal = refusal or reason
+                invalid += 1
+                invalid_labels[labels[k]] = invalid_labels.get(labels[k], 0) + 1
+                _count(problem.stats, "invalid_starts")
+                _count(problem.stats, "invalid_refused" if reason is not None else "invalid_nonfinite")
+            skipped = len(starts) - len(probed)
+            problem.stats.extra["dead_skipped_starts"] = problem.stats.extra.get("dead_skipped_starts", 0) + skipped
+            _count(problem.stats, "dead_structures")
+            raise ValueError(refusal if refusal is not None else "no finite starting point")
+    for k, (start, label) in enumerate(zip(starts, labels)):
+        start = np.asarray(start, dtype=np.float64)
         if problem.max_invalid_starts and invalid_labels.get(label, 0) >= problem.max_invalid_starts:
             # 0.13.4: a run of invalid starts of one family counts as one failure.
             skipped += 1
             _count(problem.stats, "skipped_starts")
             continue
-        reason = problem.refused(start) if problem.range_checks else None
+        value, reason = probed[k] if k in probed else evaluate(start)
         if reason is not None:
             refusal = refusal or reason
-            _count(problem.stats, "range_starts")
-            value = np.inf
-        else:
-            with section("start_eval"):
-                value = problem.loss(start)
         if np.isfinite(value):
             scored.append((value, len(scored), start, label))
         else:
             invalid += 1
             invalid_labels[label] = invalid_labels.get(label, 0) + 1
             _count(problem.stats, "invalid_starts")
+            # 0.13.6: invalid starts by cause (diagnostics only).
+            _count(problem.stats, "invalid_refused" if reason is not None else "invalid_nonfinite")
     report = dict(starts=len(starts), invalid_starts=invalid, invalid_by_family=invalid_labels)
     if skipped:
         report["skipped_starts"] = skipped

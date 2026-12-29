@@ -179,7 +179,8 @@ class FitPool:
         payload = worker_context(ctx)
         from nsr_engine import export_guard, relative
 
-        settings = dict(lp_options=dict(relative.LP_OPTIONS), budget=export_guard.MODE["budget"])
+        settings = dict(lp_options=dict(relative.LP_OPTIONS), budget=export_guard.MODE["budget"],
+                        lp_direct=relative.LP_DIRECT["on"])
         for _ in range(workers):
             proc = subprocess.Popen([sys.executable, "-m", "nsr_engine._fit_pool"], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, env=env)
@@ -257,6 +258,7 @@ def _serve() -> None:
 
             relative.LP_OPTIONS.clear()
             relative.LP_OPTIONS.update(settings["lp_options"])
+            relative.LP_DIRECT["on"] = settings.get("lp_direct", False)
             export_guard.MODE["budget"] = settings["budget"]
             _write(out, "ready")
             continue

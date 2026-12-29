@@ -50,6 +50,10 @@ MAX_PRECISION = 256
 REASONS = ("serialization_range", "constant_subtree_nonfinite", "serialization_length", "timeout")
 
 REFUSALS: Counter = Counter()
+# 0.13.6: the same counts by source, ``"<source>:<reason>"``: ``nodes`` while
+# a node count (generic constants) runs, ``export`` otherwise.
+SOURCE = {"name": "export"}
+BY_SOURCE: Counter = Counter()
 
 
 class ExportRefused(ValueError):
@@ -59,11 +63,13 @@ class ExportRefused(ValueError):
 def refuse(reason: str) -> ExportRefused:
     if not _QUIET["on"]:
         REFUSALS[reason] += 1
+        BY_SOURCE[f"{SOURCE['name']}:{reason}"] += 1
     return ExportRefused(reason)
 
 
 def count_timeout() -> None:
     REFUSALS["timeout"] += 1
+    BY_SOURCE[f"{SOURCE['name']}:timeout"] += 1
 
 
 def snapshot() -> dict:
