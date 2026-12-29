@@ -14,7 +14,8 @@ fingerprint at its default. See
 
 - `ThroughputConfig.lp_direct`: the step LPs call SciPy's HiGHS wrapper
   directly. The solutions are bitwise `linprog`'s, and each LP is 15-20%
-  faster.
+  faster. It needs SciPy's private wrapper (SciPy 1.13; not in 1.17); without
+  it the option falls back to `linprog`, with the same results.
 - `SeparationConfig.node_projection="exact"`: the sampler's node count is
   corrected with exact partial counts at every `max_nodes // 16` tokens
   and child end. The recorded projection is the exact count of the

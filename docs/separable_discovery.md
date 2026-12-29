@@ -2116,6 +2116,10 @@ identical to the run without. It saves 15-20% per LP (n=24: 0.99 to 0.82
 ms; n=456: 5.8 to 5.0 ms), about 2-3% of a batch. Child-search LP calls per
 fit were not reduced: an SLP iteration changes its trust region, so it
 needs a new LP, and HiGHS cannot be warm-started through SciPy.
+`lp_direct` uses SciPy's private HiGHS wrapper (present in SciPy 1.13, where
+it was measured; gone in SciPy 1.17). Where it is missing, the option falls
+back to `linprog`, with the same solutions and no saving, and counts
+`lp_direct_unavailable` in the fit statistics.
 
 Not done: lazy exports and new fast node-count rules. Exports
 determine the archive's points and rewards, so exporting only what "can

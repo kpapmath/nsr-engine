@@ -104,7 +104,10 @@ def test_timer_table_sums_to_wall_time_and_child_lp_seconds_agree(baseline):
 def test_direct_lps_equal_linprog_bitwise():
     from scipy.optimize import linprog
 
-    from nsr_engine.relative import _direct_linprog
+    from nsr_engine.relative import _direct_linprog, direct_available
+
+    if not direct_available():
+        pytest.skip("this SciPy has no private HiGHS wrapper; lp_direct falls back to linprog")
 
     rng = np.random.default_rng(1)
     for trial in range(200):
@@ -396,3 +399,17 @@ def test_expression_error_is_inf_for_a_formula_nonfinite_on_a_fitting_row(monkey
     pole = 1 / (sp.Symbol(column) - sp.Float(value))
     assert expression_error(ctx, pole) == math.inf
     assert math.isfinite(expression_error(ctx, sp.Float(1.0) + 0 * sp.Symbol(column)))
+
+
+def test_lp_direct_falls_back_to_linprog_without_the_private_wrapper(monkeypatch):
+    from nsr_engine import relative
+
+    monkeypatch.setitem(relative._DIRECT_OK, "ok", False)
+    monkeypatch.setitem(relative.LP_DIRECT, "on", True)
+    r = np.array([1.0, -2.0, 0.5])
+    jac = np.array([[1.0], [2.0], [0.5]])
+    from nsr_engine.freeconst import FitStats
+
+    stats = FitStats()
+    step = relative._step(r, jac, [(-10.0, 10.0)], np.arange(3), stats)
+    assert np.isfinite(step).all() and stats.extra.get("lp_direct_unavailable", 0) >= 1

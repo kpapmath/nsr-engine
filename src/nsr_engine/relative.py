@@ -145,6 +145,25 @@ LP_OPTIONS: dict = {}
 # model linprog would build, skipping linprog's input handling. Same model,
 # same options, same status checks: the same solution (tested).
 LP_DIRECT = {"on": False}
+_DIRECT_OK: dict = {}
+
+
+def direct_available() -> bool:
+    """Whether SciPy's private HiGHS wrapper has the layout :func:`_direct_linprog` uses.
+
+    It does in the SciPy versions tested (1.13); SciPy 1.17 no longer ships
+    ``scipy.optimize._highs``. Where it is missing, ``lp_direct`` falls back to
+    ``linprog`` (the same solutions, no saving).
+    """
+    if "ok" not in _DIRECT_OK:
+        try:
+            from scipy.optimize._highs._highs_wrapper import _highs_wrapper  # noqa: F401
+            from scipy.optimize._linprog_highs import _highs_to_scipy_status_message  # noqa: F401
+            from scipy.optimize._linprog_util import _check_result  # noqa: F401
+            _DIRECT_OK["ok"] = True
+        except ImportError:
+            _DIRECT_OK["ok"] = False
+    return _DIRECT_OK["ok"]
 
 
 def _direct_linprog(c, A_ub, b_ub, bounds, options):
@@ -218,7 +237,9 @@ def _step(r, jac, bounds, initial, stats):
         # the pathological ones as failures independent of machine speed. The
         # wall-clock limit is only a far backstop.
         options = {"maxiter": _LP_ITERATIONS, "time_limit": _LP_SECONDS, **LP_OPTIONS}
-        if LP_DIRECT["on"]:
+        if LP_DIRECT["on"] and not direct_available():
+            _count(stats, "lp_direct_unavailable")
+        if LP_DIRECT["on"] and direct_available():
             x, success = _direct_linprog(np.r_[np.zeros(m), 1.0], matrix, np.r_[-b, b],
                                          bounds + [(0, None)], options)
         else:
