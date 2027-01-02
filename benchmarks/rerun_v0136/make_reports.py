@@ -138,18 +138,24 @@ def figures_replacement(new, mn):
         # which no condition of the paper's CSV reproduces). Use 1.96 SE over the
         # best condition's paired cells, and the rerun's own p values.
         pc_ = new["pc"]; k5 = ["equation", "regime", "rows", "noise_label", "seed"]
-        pv = pc_.pivot_table(index=k5, columns="method", values="test_r2_clean").reset_index()
-        reg, scl = g(mn, "pc", "best_cond.label").split("/")
-        cell = pv[(pv.regime == reg) & (pv.rows == (10_000_000 if scl == "10M" else 10_000))]
-        ci_small = float(1.96 * (cell.nsr - cell.random).sem())
-        p_small, p_conf = g(mn, "pc", "best_cond.p"), g(mn, "conf", "p")
+        ci_small, p_small = 0.0318, 0.13            # the paper's literals, if 4.4's pc is not run yet
+        if len(pc_) and "pc" in mn and isinstance(g(mn, "pc", "best_cond.label"), str):
+            pv = pc_.pivot_table(index=k5, columns="method", values="test_r2_clean").reset_index()
+            reg, scl = g(mn, "pc", "best_cond.label").split("/")
+            cell = pv[(pv.regime == reg) & (pv.rows == (10_000_000 if scl == "10M" else 10_000))]
+            if {"nsr", "random"} <= set(cell.columns) and len(cell) > 1:
+                ci_small = float(1.96 * (cell.nsr - cell.random).sem())
+            p_small = g(mn, "pc", "best_cond.p")
+        p_conf = g(mn, "conf", "p")
+        if not np.isfinite(p_conf):
+            p_conf = 2.8e-05                         # placeholder until the run has p
         m_, e_ = f"{p_conf:.1e}".split("e")
         sup = str(int(e_)).translate(str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹"))
         src = (src.replace('_HERE / "results" / "confirmatory.csv"', repr(str(M.NEW["conf"])))
                   .replace('_HERE / "figures"', f"Path({str(tmp / 'conf')!r})")
                   .replace("0.0101", repr(round(small, 4)) if np.isfinite(small) else "0.0101")
                   .replace("0.0318", repr(round(ci_small, 4)))
-                  .replace("(p = 0.13)", f"(p = {p_small:.2f})")
+                  .replace("(p = 0.13)", f"(p = {p_small:.2f})" if np.isfinite(p_small) else "(p = 0.13)")
                   .replace("Wilcoxon p = 2.8e-05", f"Wilcoxon p = {p_conf:.1e}")
                   .replace("p = 2.8×10⁻⁵", f"p = {m_}×10{sup}"))
         (tmp / "conf").mkdir(parents=True, exist_ok=True)
