@@ -1,0 +1,71 @@
+target,split,band,r2,recovery,n_features,source,pretty
+gen_d4v6_012,heldout,0.2-0.5,0.256707120840481,0.0,6,gen,cos((-x0 + x3 + 2*x5)*sqrt(Abs(x5**2)))
+gen_d3v3_000,dev,0.2-0.5,0.3330959885842843,0.0,3,gen,sin(x0*x2 + x2 + 1)
+gen_d3v5_007,heldout,0.2-0.5,0.3363317185974779,0.0,5,gen,-x1 - x2 - (x0 - x3)*(x1 + x3) + sqrt(Abs(x3))
+gen_d4v4_013,heldout,0.2-0.5,0.3502091193828862,0.0,4,gen,-x1**2 + (x0 - x2**2)*(cos(x0) - 1) - log(Abs(x2 + x3) + 1)
+gen_d3v3_009,heldout,0.2-0.5,0.3516518712253005,0.0,3,gen,Abs(sin(x0 - x2))
+gen_d4v4_001,heldout,0.2-0.5,0.3939184994568539,0.0,4,gen,-(x0 - x1)*(x1 - x2) - 16 - log(sin(3) + 1)
+gen_d3v5_008,dev,0.2-0.5,0.3949998959520425,0.0,5,gen,-x2*x4*(x0 + x4)*(x3 - x4)
+gen_d4v6_007,heldout,0.2-0.5,0.4057543204159092,0.0,6,gen,log(log(log(Abs(x5) + 1) + 1) + 1)*log(Abs(x0*x5 - x1 + 1) + 1)
+gen_d4v6_009,heldout,0.2-0.5,0.4216112437986734,0.0,6,gen,2*x0 + x1 - 2*x3 - x4**2 - x4 - Abs(x2 - x3 + cos(1))
+gen_d4v4_002,heldout,0.2-0.5,0.4445482209459244,0.0,4,gen,(2*x0 + x1)*sin(cos(1)) - (x0 - 2*x1 + x2)**2
+gen_d3v5_012,heldout,0.2-0.5,0.4604548922617376,0.0,5,gen,(x0 - x1)*(x4 + 1) + cos(x2 + 3)
+gen_d4v6_001,dev,0.2-0.5,0.4977684947052626,0.0,6,gen,(x0 - 2*x3 - 2*x5 + 2)**2
+gen_d3v3_010,heldout,0.2-0.5,0.4997024562985945,0.0,3,gen,-x2**2 + Abs(x0 - x2)
+gen_d3v5_011,dev,0.5-0.8,0.5005967298921109,0.0,5,gen,3*x4*(x2 + x3) + 1
+gen_d4v6_010,heldout,0.5-0.8,0.521303100878645,0.0,6,gen,x0*x1 + 2*x0*(x0 + x1) + x0 + x1*x4 - x1 - 3*x2 - x4 + cos(x2) + 1
+gen_d4v4_009,heldout,0.5-0.8,0.5222500352926125,0.0,4,gen,-sin(-x2**4 + Abs(x0) + log(2))
+gen_d4v6_000,heldout,0.5-0.8,0.5531664592139555,0.0,6,gen,Abs(x3**2*(x5 + 3)*Abs(cos(x0)))
+gen_d4v6_006,dev,0.5-0.8,0.5539809577909136,0.0,6,gen,Abs(log(Abs(x4) + 1)**2 - sqrt(Abs(x3**2)))
+base_bilinear_plus_linear,heldout,0.5-0.8,0.5714535440051876,0.0,3,base,x0*x1 + x2
+gen_d4v6_003,dev,0.5-0.8,0.6022839558603249,0.0,6,gen,log(Abs(x0**2 + 2*x1 - 5 + sqrt(3)) + 1)
+gen_d4v6_005,heldout,0.5-0.8,0.602692937464885,0.0,6,gen,(x3**2 + log(Abs(x2) + 1) + cos(x1))*(-x0 + x1 + x2 + log(Abs(x2 + 3) + 1) - 2)
+gen_d4v4_010,heldout,0.5-0.8,0.6110650569218516,0.0,4,gen,(-x2 + x3*(x1 + x3) + sin(x0) - 3)*sqrt(Abs(x1 + x3))
+gen_d3v3_002,heldout,0.5-0.8,0.6460969520225971,0.0,3,gen,(x2 + 1)*(x1 + 2*x2 - 2)
+gen_d3v3_006,heldout,0.5-0.8,0.6510516521297111,0.0,3,gen,-x0 - x1 + x2 - log(Abs(x0) + 1) + 2
+gen_d3v5_000,dev,0.5-0.8,0.6604992225674325,0.0,5,gen,4*x2*x3*(x2 - log(Abs(x0) + 1) + 1)
+gen_d4v6_013,heldout,0.5-0.8,0.6848972644419965,0.0,6,gen,(-x1 + x5 + sin(1))**4
+base_damped_product,heldout,0.5-0.8,0.7046482409300086,0.0,2,base,exp(-x0)*x1
+gen_d2v2_003,heldout,0.5-0.8,0.7232755761530191,0.0,2,gen,x1**2*(x0 + x1)
+gen_d3v5_013,heldout,0.5-0.8,0.7543317349181331,0.0,5,gen,-(x0 - x1)**2 + log(Abs(x0 + 3) + 1)
+gen_d3v3_011,heldout,0.5-0.8,0.7806583390294001,0.0,3,gen,-x0**2 + x0 - x1 + x2 + cos(2) + 2
+base_sin_plus_linear,heldout,0.5-0.8,0.79195721885662,0.0,2,base,sin(x0) + x1
+gen_d2v2_013,heldout,0.5-0.8,0.7928704638032662,0.0,2,gen,(x0 - 1)*(x0 + x1)
+gen_d3v3_005,heldout,0.8-0.95,0.8028766210452914,0.0,3,gen,-x0**2*log(3) - x0 + x1 + 3*x2
+gen_d4v4_012,dev,0.8-0.95,0.8065097537292522,0.0,4,gen,sqrt(Abs(sin(x1) + cos(x2) - sqrt(Abs(x0)) - 3))
+gen_d3v3_013,heldout,0.8-0.95,0.8115651466405042,0.0,3,gen,x0*x1*(x0 - 2) + x2**2*sqrt(Abs(x1))
+gen_d4v4_004,dev,0.8-0.95,0.8141609129362948,0.0,4,gen,-x0 - x1 - log(Abs(x0) + 1) + log(Abs(x2**2 + cos(x2)) + 1) + cos(x1*x2)
+gen_d3v5_002,heldout,0.8-0.95,0.8278283844588951,0.0,5,gen,cos(x1 + x2 - sqrt(Abs(x3)))
+base_poly_trig_mix,dev,0.8-0.95,0.8497672322918023,0.0,3,base,x0**2 + sin(x1) - 0.5*x2
+gen_d3v5_010,heldout,0.8-0.95,0.857493546347384,0.0,5,gen,x0 + x4 - (x2 - x4)*(x3 + 3) - log(2)
+gen_d3v5_003,heldout,0.8-0.95,0.8679034870615426,0.0,5,gen,(x0*x4 + 9)*log(Abs(x0) + 1)*cos(x0)
+base_square_plus_linear,heldout,0.8-0.95,0.8694436488863141,0.3333333333333333,2,base,x0**2 + x1
+nguyen_nguyen11,heldout,0.8-0.95,0.8797200699768788,0.0,2,nguyen,x^y = exp(y log x)
+nguyen_nguyen10,heldout,0.8-0.95,0.8922389522658398,0.0,2,nguyen,2 sin(x) cos(y)
+gen_d3v5_005,heldout,0.8-0.95,0.9000803721671927,0.0,5,gen,3*x2 - x4 - 1 - sin(1)
+gen_d3v3_003,heldout,0.8-0.95,0.9366154249828867,0.0,3,gen,-x0 - x1**2 - x1 + sin(x0) + 3
+nguyen_nguyen12,heldout,0.8-0.95,0.9375724993764956,0.0,2,nguyen,x^4 - x^3 + 0.5 y^2 - y
+gen_d2v2_000,dev,0.8-0.95,0.9402455452904968,0.0,2,gen,-3*x0 + sin(x1)
+base_sqrt_plus_product,heldout,0.8-0.95,0.9411821946923904,0.0,3,base,sqrt(|x0|) + x1*x2
+gen_d3v3_001,heldout,0.8-0.95,0.9421120532256144,0.0,3,gen,-x1 + x2**4 - cos(x2) + 1
+gen_d4v6_004,heldout,0.8-0.95,0.948734843533242,0.0,6,gen,-(x5 - Abs(x2) + 2)*log(Abs(x2 - 3) + 1) - 3*Abs(x5)**2
+gen_d3v5_004,heldout,>0.95,0.9681885128666512,0.0,5,gen,-2*(x0 + x3)*log(2) + log(Abs(x1 + x4) + 1)
+gen_d3v3_008,heldout,>0.95,0.9743123008985294,0.0,3,gen,sqrt(Abs(x1 + x2 - 4))
+nguyen_nguyen9,heldout,>0.95,0.975157969768858,0.0,2,nguyen,sin(x) + sin(y^2)
+gen_d3v5_006,dev,>0.95,0.9824846130552852,0.0,5,gen,cos(x2)**2
+nguyen_nguyen1,heldout,>0.95,0.995253943583188,0.0,1,nguyen,x^3 + x^2 + x
+gen_d2v2_006,dev,>0.95,0.995728927908216,0.3333333333333333,2,gen,2*x0*cos(x0)
+gen_d4v4_008,heldout,>0.95,0.997406595090028,0.0,4,gen,sin(sin(2*x3))
+gen_d3v3_007,dev,>0.95,0.9978045065986884,0.0,3,gen,-sin(log(Abs(x1) + 1) - sin(1))
+gen_d3v5_009,heldout,>0.95,0.9987556871673468,0.0,5,gen,sin(x1**2) + Abs(x1**2)
+nguyen_nguyen5,heldout,>0.95,0.9989612106424276,0.6666666666666666,1,nguyen,sin(x^2)cos(x) - 1
+gen_d3v5_001,dev,<0.2,-5.220071592533466,0.0,5,gen,log(Abs(x2 - x3) + 1)
+gen_d4v4_011,heldout,<0.2,-1.248269417958762,0.0,4,gen,-3*(x2 - 2)*(x2 - 1)*Abs(x2*sqrt(x0 + Abs(x1) + 2))
+gen_d4v6_011,heldout,<0.2,-0.0033003177676512,0.0,6,gen,log(Abs(cos(x1 - x3 + Abs(x5))) + 1)
+gen_d4v4_006,heldout,<0.2,0.0040283848231381,0.0,4,gen,-sin((3*x0 + x3)*(x0*x3 - x0 + 3))
+gen_d4v4_000,heldout,<0.2,0.047479320002108,0.0,4,gen,x0*x1**2*x2*(x0 - x1)*(x0 + x1) - cos(Abs(x2**2))
+gen_d4v6_002,heldout,<0.2,0.0498029549755829,0.0,6,gen,cos(x0 - 2*x3 + x5 - 1)
+gen_d4v4_007,heldout,<0.2,0.145270644160011,0.0,4,gen,Abs(x0*x3 - x1**2 - Abs(x0) + 3)
+gen_d4v4_005,heldout,<0.2,0.1636549839441508,0.0,4,gen,-(-x0 + x1 + 3)*log(4**Abs(x1))*sin(4*x0**2)
+nguyen_nguyen6,heldout,>0.95,0.9991481056939808,0.6666666666666666,1,nguyen,sin(x) + sin(x + x^2)
+nguyen_nguyen8,heldout,>0.95,0.999198183512202,0.3333333333333333,1,nguyen,sqrt(x)
